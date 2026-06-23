@@ -26,8 +26,8 @@ template <
     uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
     uint32_t STORE_BLOCK_M,
     uint32_t SF_BLOCK_M, uint32_t SF_BLOCK_N,
-    uint32_t kNumMaxPoolTokens,
-    uint32_t kNumPaddedSFPoolTokens,
+    uint32_t kNumRingTokens,
+    uint32_t kNumSFRingTokens,
     uint32_t kNumStages,
     uint32_t kNumBytesPerPull,
     uint32_t kNumDispatchThreads, uint32_t kNumNonEpilogueThreads,
@@ -45,7 +45,8 @@ template <
     uint32_t kNumEpilogueWarpgroups = kNumEpilogueWarps / 4,
     uint32_t kNumThreads = kNumDispatchThreads + kNumNonEpilogueThreads + kNumEpilogueThreads,
     uint32_t kNumTokensPerWarp = 32 / kNumTopk,
-    uint32_t kNumExpertsPerRank = kNumExperts / kNumRanks
+    uint32_t kNumExpertsPerRank = kNumExperts / kNumRanks,
+    uint32_t kNumRingBlocks = kNumRingTokens / BLOCK_M
 >
 CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void
 sm100_fp8_fp4_mega_moe_impl(void* y,
@@ -93,7 +94,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
     // Workspaces
     const auto workspace = layout::Workspace(
-        sym_buffer.get_base_ptr(), kNumRanks, kNumExperts, kNumMaxTokensPerRank, kNumTopk);
+        sym_buffer.get_base_ptr(), kNumRanks, kNumExperts, kNumMaxTokensPerRank, kNumTopk, kNumRingTokens);
 
     // Token and buffer layouts
     constexpr auto fp8_token_layout = layout::Data(kHidden);
@@ -134,22 +135,22 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
     // L1 inputs
     const auto l1_token_buffer = layout::Buffer(
-        fp8_token_layout, 1, kNumMaxPoolTokens,
+        fp8_token_layout, 1, kNumRingTokens,
         input_topk_weights_buffer.get_end_ptr());
     const auto l1_sf_buffer = layout::Buffer(
-        fp8_sf_layout, 1, kNumPaddedSFPoolTokens,
+        fp8_sf_layout, 1, kNumSFRingTokens,
         l1_token_buffer.get_end_ptr());
     const auto l1_topk_weights_buffer = layout::Buffer(
-        l1_topk_weights_layout, 1, kNumMaxPoolTokens,
+        l1_topk_weights_layout, 1, kNumRingTokens,
         l1_sf_buffer.get_end_ptr());
 
     // L2 inputs
     const auto l2_token_buffer = layout::Buffer(
-        fp8_intermediate_token_layout, 1, kNumMaxPoolTokens,
+        fp8_intermediate_token_layout, 1, kNumRingTokens,
         l1_topk_weights_buffer.get_end_ptr()
     );
     const auto l2_sf_buffer = layout::Buffer(
-        fp8_intermediate_sf_layout, 1, kNumPaddedSFPoolTokens,
+        fp8_intermediate_sf_layout, 1, kNumSFRingTokens,
         l2_token_buffer.get_end_ptr()
     );
 
@@ -521,9 +522,19 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
             // TMA load token from remote rank and store into local
             const uint32_t pool_token_idx = expert_pool_block_offset * BLOCK_M + token_idx_in_expert;
+            const uint32_t pool_block_idx = pool_token_idx / BLOCK_M;
+
+            // Wait for ring buffer slot to be available (previous consumer must have finished all N blocks)
+            constexpr uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N;
+            const auto l1_empty_count_target = (pool_block_idx / kNumRingBlocks) * kNumL1BlockNs;
+            if (l1_empty_count_target > 0) {
+                const auto empty_ptr = workspace.get_l1_empty_count_ptr(pool_block_idx % kNumRingBlocks);
+                while (ptx::ld_acq(empty_ptr) < l1_empty_count_target);
+            }
+
             const auto src_base_ptr = sym_buffer.map(
                 input_token_buffer.get_data_buffer(src_token_idx).get_base_ptr(), current_rank_in_expert_idx);
-            const auto dst_base_ptr = l1_token_buffer.get_data_buffer(pool_token_idx).get_base_ptr();
+            const auto dst_base_ptr = l1_token_buffer.get_data_buffer(pool_token_idx % kNumRingTokens).get_base_ptr();
             const auto issue_and_wait_pull_store = [&](const uint32_t& i) {
                 ptx::mbarrier_wait_and_flip_phase(pull_mbarrier, pull_mbarrier_phase);
                 ptx::tma_store_1d(
@@ -554,13 +565,15 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 input_sf_buffer.get_data_buffer(src_token_idx).get_base_ptr<uint32_t>(),
                 current_rank_in_expert_idx);
             const auto local_sf_ptr = l1_sf_buffer.get_base_ptr<uint32_t>();
-            const auto sf_pool_token_idx = expert_pool_block_offset * SF_BLOCK_M +
-                transform_sf_token_idx(token_idx_in_expert);
+            const uint32_t ring_block_idx = pool_block_idx % kNumRingBlocks;
+            const uint32_t token_idx_in_block = token_idx_in_expert % BLOCK_M;
+            const auto sf_ring_token_idx = ring_block_idx * SF_BLOCK_M +
+                transform_sf_token_idx(token_idx_in_block);
             #pragma unroll
             for (uint32_t i = 0; i < math::constexpr_ceil_div(kNumSFUint32, 32u); ++ i) {
                 const uint32_t j = i * 32 + lane_idx;
                 if (j < kNumSFUint32)
-                    local_sf_ptr[j * kNumPaddedSFPoolTokens + sf_pool_token_idx] = remote_sf_ptr[j];
+                    local_sf_ptr[j * kNumSFRingTokens + sf_ring_token_idx] = remote_sf_ptr[j];
             }
             __syncwarp();
 
@@ -570,16 +583,19 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 const auto weight = *sym_buffer.map(
                     input_topk_weights_buffer.get_base_ptr<float>() + src_token_topk_idx,
                     current_rank_in_expert_idx);
-                *l1_topk_weights_buffer.get_data_buffer(pool_token_idx).get_base_ptr<float>() = weight;
+                *l1_topk_weights_buffer.get_data_buffer(pool_token_idx % kNumRingTokens).template get_base_ptr<float>() = weight;
 
-                // Write source metadata for combine write-back
+                // Write source metadata for combine write-back (logical pool token)
                 *workspace.get_token_src_metadata_ptr(pool_token_idx) =
                     {current_rank_in_expert_idx, src_token_idx, src_topk_idx};
 
                 // Complete last chunk's store
                 issue_and_wait_pull_store(kNumChunks - 1);
+                const bool is_last_token = (token_idx == expert_end_idx - 1);
                 ptx::red_add_rel(
-                    workspace.get_l1_arrival_count_ptr(expert_pool_block_offset + token_idx_in_expert / BLOCK_M), 1);
+                    workspace.get_l1_full_count_ptr(pool_block_idx % kNumRingBlocks), 
+                    is_last_token ? BLOCK_M - (token_idx_in_expert % BLOCK_M) : 1u
+                );
             }
             __syncwarp();
         }
@@ -623,10 +639,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     *workspace.get_expert_recv_count_ptr(j, i) = 0;
                 __syncwarp();
 
-                // Clean L1 and L2 arrival stuffs
+                // Clean L1 and L2 full stuffs and ring buffer counts
                 for (uint32_t j = thread_idx; j < num_recv_m_blocks; j += kNumDispatchThreads) {
-                    *workspace.get_l1_arrival_count_ptr(expert_pool_block_offset + j) = 0;
-                    *workspace.get_l2_arrival_mask_ptr(expert_pool_block_offset + j) = 0;
+                    *workspace.get_l1_full_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
+                    *workspace.get_l1_empty_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
+                    *workspace.get_l2_full_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
+                    *workspace.get_l2_empty_count_ptr((expert_pool_block_offset + j) % kNumRingBlocks) = 0;
                 }
                 __syncwarp();
             }
@@ -659,49 +677,39 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
             // Compute pool block offset for this expert
             const uint32_t pool_block_idx = scheduler.get_current_pool_block_offset() + m_block_idx;
+            const uint32_t ring_block_idx = pool_block_idx % kNumRingBlocks;
 
             // Wait the entire token arrival for linear 1
             if (block_phase == sched::BlockPhase::Linear1) {
-                const auto ptr = workspace.get_l1_arrival_count_ptr(pool_block_idx);
-                const auto expected = scheduler.template get_valid_m<false>();
-                while (ptx::ld_acq(ptr) != expected);
+                const auto ptr = workspace.get_l1_full_count_ptr(ring_block_idx);
+                const auto num_expected_tokens = BLOCK_M * (pool_block_idx / kNumRingBlocks + 1);
+                while (ptx::ld_acq(ptr) != num_expected_tokens);
             } else {
-                // The L1 output's block N is halved into `BLOCK_K / 2`, so we have to wait 2x L1 blocks' arrival
-                // NOTES: Originally we wait blocks on-demand to overlap L1 calculation
-                // with L2, but this optimization is negative when `num_experts_per_wave`
-                // guarantees L1's completion when L2 starts. So we remove it.
-                // In the future, if `num_experts_per_wave` is not large enough
-                // due to small `num_experts_per_rank`, we may need to add it back or add a switch
-                DG_STATIC_ASSERT(BLOCK_K % BLOCK_N == 0, "Invalid block sizes");
-                const auto ptr = workspace.get_l2_arrival_mask_ptr(pool_block_idx);
-
-                constexpr uint32_t kShiftOffset = (L2_SHAPE_K / BLOCK_N) * 2;
-                DG_STATIC_ASSERT(kShiftOffset <= 64, "Invalid shift amount");
-                constexpr uint64_t kExpectedMask = kShiftOffset == 64 ?
-                    static_cast<uint64_t>(-1) : (1ull << kShiftOffset) - 1;
-                while (ptx::ld_acq_gpu(ptr) != kExpectedMask);
+                const auto ptr = workspace.get_l2_full_count_ptr(ring_block_idx);
+                const auto num_expected_blocks = (L2_SHAPE_K / BLOCK_N) * 2 * (pool_block_idx / kNumRingBlocks + 1);
+                while (ptx::ld_acq(ptr) != num_expected_blocks);
             }
 
             for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
                 // Wait consumer release
                 shared_storage.empty_barriers[stage_idx].wait(phase ^ 1);
 
-                // Compute token offset from pool block index
-                uint32_t m_idx = pool_block_idx * BLOCK_M;
+                // Compute token offsets from ring block index
+                uint32_t ring_m_idx = ring_block_idx * BLOCK_M;
                 uint32_t k_idx = k_block_idx * BLOCK_K;
-                uint32_t sfa_m_idx = pool_block_idx * SF_BLOCK_M;
+                uint32_t sfa_ring_m_idx = ring_block_idx * SF_BLOCK_M;
                 uint32_t sfa_k_idx = k_block_idx * (BLOCK_K / 128);
 
                 // Add 2 CTA offsets for non-leader CTA
                 if (not is_leader_cta)
-                    m_idx += scheduler.template get_valid_m<true>() / 2;
+                    ring_m_idx += scheduler.template get_valid_m<true>() / 2;
 
                 // TMA copy tokens and SFA, then arrive at full barrier
                 if (cute::elect_one_sync()) {
                     tma::copy<BLOCK_K, LOAD_BLOCK_M, kSwizzleAMode, a_dtype_t>(
-                        tensor_map_a_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_a[stage_idx], k_idx, m_idx, 2);
+                        tensor_map_a_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_a[stage_idx], k_idx, ring_m_idx, 2);
                     tma::copy<SF_BLOCK_M, 1, 0>(
-                        tensor_map_sfa_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_sfa[stage_idx], sfa_m_idx, sfa_k_idx, 2);
+                        tensor_map_sfa_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_sfa[stage_idx], sfa_ring_m_idx, sfa_k_idx, 2);
                     if (is_leader_cta) {
                         shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(sizeof(SharedStorage::smem_a[0]) * 2 + sizeof(SharedStorage::smem_sfa[0]) * 2);
                     } else {
@@ -922,10 +930,17 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             // NOTES: use shuffle here to let NVCC know warp divergence won't happen
             const uint32_t valid_m = ptx::exchange(scheduler.template get_valid_m<false>(), 0);
             const uint32_t pool_block_idx = scheduler.get_current_pool_block_offset() + m_block_idx;
-            uint32_t m_idx = pool_block_idx * BLOCK_M;
+            const uint32_t ring_block_idx = pool_block_idx % kNumRingBlocks;
+            const uint32_t ring_m_idx = ring_block_idx * BLOCK_M;  // Ring-buffer offset for reusable data buffers
+            const uint32_t pool_m_idx = pool_block_idx * BLOCK_M;       // Full-pool offset for non-ring metadata
             uint32_t n_idx = n_block_idx * BLOCK_N;
 
             if (block_phase == sched::BlockPhase::Linear1) {
+                // Wait L2 block empty
+                const auto l2_empty_ptr = workspace.get_l2_empty_count_ptr(ring_block_idx);
+                const auto num_expected_blocks = (L2_SHAPE_N / BLOCK_N) * (pool_block_idx / kNumRingBlocks);
+                while (ptx::ld_acq(l2_empty_ptr) != num_expected_blocks);
+
                 // Unified L1 epilogue: SwiGLU in-place using granularity 8 interleaved weights
                 // With `SM100_TMEM_LOAD_16dp256b1x`, gate/up pairs are:
                 float stored_cached_weight = 0;
@@ -940,7 +955,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     }
 
                     // Iterate all atoms in the store block
-                    float2 swiglu_values[kNumAtomsPerStore * 2];
+                    float2 activation_values[kNumAtomsPerStore][2];
                     float2 amax_values[kNumAtomsPerStore];
                     #pragma unroll
                     for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
@@ -950,8 +965,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         DG_STATIC_ASSERT(32 % ATOM_M == 0, "Invalid block size");
                         if ((j * ATOM_M) % 32 == 0 and (WG_BLOCK_M % 32 == 0 or j * ATOM_M + lane_idx < WG_BLOCK_M)) {
                             stored_cached_weight = *l1_topk_weights_buffer
-                                .get_data_buffer(m_idx + epilogue_wg_idx * WG_BLOCK_M + j * ATOM_M + lane_idx)
-                                .get_base_ptr<float>();
+                                .get_data_buffer(ring_m_idx + epilogue_wg_idx * WG_BLOCK_M + j * ATOM_M + lane_idx)
+                                .template get_base_ptr<float>();
                         }
 
                         // Load weights from register cache
@@ -975,6 +990,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             shared_storage.tmem_empty_barriers[accum_stage_idx].arrive(0u);
                         }
 
+                        // Apply SwiGLU: silu(gate) * up
                         auto fp32_values = reinterpret_cast<float2*>(raw_values);
                         #pragma unroll
                         for (uint32_t k = 0; k < 2; ++ k) {
@@ -1000,16 +1016,24 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                 gate = {gate.x / denom.x, gate.y / denom.y};
                             }
                             const auto up = __bfloat1622float2(bf16_up);
-                            swiglu_values[i * 2 + k] = __fmul2_rn(__fmul2_rn(gate, up), weights);
+                            activation_values[i][k] = __fmul2_rn(__fmul2_rn(gate, up), weights);
                         }
 
-                        // Amax reduction
+                        // Amax reduction (thread-level)
+                        float2 thread_local_amax = {0.f, 0.f};
+                        #pragma unroll
+                        for (uint32_t k = 0; k < 2; ++ k) {
+                            thread_local_amax.x = cute::max(thread_local_amax.x, cute::abs(activation_values[i][k].x));
+                            thread_local_amax.y = cute::max(thread_local_amax.y, cute::abs(activation_values[i][k].y));
+                        }
+
+                        // Amax reduction (warp-level)
                         amax_values[i].x = math::warp_reduce<4, true>(
-                            cute::max(cute::abs(swiglu_values[i * 2 + 0].x), cute::abs(swiglu_values[i * 2 + 1].x)),
-                            math::ReduceMax<float>());
+                            thread_local_amax.x, math::ReduceMax<float>());
                         amax_values[i].y = math::warp_reduce<4, true>(
-                            cute::max(cute::abs(swiglu_values[i * 2 + 0].y), cute::abs(swiglu_values[i * 2 + 1].y)),
-                            math::ReduceMax<float>());
+                            thread_local_amax.y, math::ReduceMax<float>());
+
+                        // Reduce amax (warp-pair-level)
                         if (lane_idx < 4)
                             shared_storage.amax_reduction[epilogue_warp_idx][i * (ATOM_M / 2) + lane_idx] = amax_values[i];
                         __syncwarp();
@@ -1024,7 +1048,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     // Cast to FP8 E4M3 and store into shared memory
                     #pragma unroll
                     for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
-                        // Reduce amax
+                        // Reduce amax (warp-pair-level)
                         const float2 wp_amax =
                             shared_storage.amax_reduction[epilogue_warp_idx ^ 1][i * (ATOM_M / 2) + lane_idx % 4];
                         amax_values[i].x = cute::max(amax_values[i].x, wp_amax.x);
@@ -1035,8 +1059,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         math::get_e4m3_sf_and_sf_inv(amax_values[i], sf, sf_inv);
 
                         // Cast
-                        const float2 upper = __fmul2_rn(swiglu_values[i * 2 + 0], sf_inv);
-                        const float2 lower = __fmul2_rn(swiglu_values[i * 2 + 1], sf_inv);
+                        const float2 upper = __fmul2_rn(activation_values[i][0], sf_inv);
+                        const float2 lower = __fmul2_rn(activation_values[i][1], sf_inv);
                         const auto fp8x4_values = __nv_fp8x4_e4m3(make_float4(upper.x, upper.y, lower.x, lower.y));
 
                         // STSM
@@ -1053,9 +1077,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         // Only one warp per pair writes (both hold the same SF after cross-warp reduce)
                         // Each lane < 4 holds SF for 2 rows (sf.x and sf.y)
                         if (warp_idx_in_wg % 2 == 0 and lane_idx < 4) {
-                            const uint32_t k_idx = n_block_idx * (BLOCK_N / kGranK / 2) + warp_idx_in_wg / 2;
+                            const uint32_t k_idx = n_block_idx * 2 + warp_idx_in_wg / 2;
                             const uint32_t k_uint_idx = k_idx / 4, byte_idx = k_idx % 4;
-                            const uint32_t mn_stride = kNumPaddedSFPoolTokens * sizeof(uint32_t);
+                            const uint32_t mn_stride = kNumSFRingTokens * sizeof(uint32_t);
                             const auto sf_base_ptr = l2_sf_buffer.get_base_ptr<uint8_t>();
                             // NOTES: consecutive tokens (t, t + 1) are in the same 32-group, so `sf_idx` differs by 4
                             // NOTES: originally there was:
@@ -1067,9 +1091,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             // This reduce the number of computation instructions.
                             const uint32_t token_base_idx = epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M + i * ATOM_M;
                             __builtin_assume(token_base_idx < BLOCK_M);
-                            const auto sf_pool_token_idx = scheduler.get_current_pool_block_offset() * SF_BLOCK_M
-                                + m_block_idx * SF_BLOCK_M + transform_sf_token_idx(token_base_idx) + (lane_idx * 2) * 4;
-                            const auto sf_addr = k_uint_idx * mn_stride + sf_pool_token_idx * static_cast<uint32_t>(sizeof(uint32_t)) + byte_idx;
+                            const auto sf_ring_token_idx = ring_block_idx * SF_BLOCK_M
+                                + transform_sf_token_idx(token_base_idx) + (lane_idx * 2) * 4;
+                            const auto sf_addr = k_uint_idx * mn_stride + sf_ring_token_idx * static_cast<uint32_t>(sizeof(uint32_t)) + byte_idx;
                             sf_base_ptr[sf_addr] =
                                 (*reinterpret_cast<const uint32_t*>(&sf.x) >> 23);
                             sf_base_ptr[sf_addr + 4 * static_cast<uint32_t>(sizeof(uint32_t))] =
@@ -1087,25 +1111,33 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             &tensor_map_l1_output,
                             shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx],
                             out_n_idx,
-                            m_idx + epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M);
+                            ring_m_idx + epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M);
                         cute::tma_store_arrive();
                     }
                     __syncwarp();
                 }
 
-                // Notify L2
+                // Notify L2 and increment L1 empty count
                 // TODO: less epilogue sync scope
                 ptx::tma_store_wait<0>();
                 ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
                 if (epilogue_warp_idx == 0 and cute::elect_one_sync()) {
-                    DG_STATIC_ASSERT(L2_SHAPE_K <= 64 * L1_OUT_BLOCK_N, "L2 shape K is too large");
-                    ptx::red_or_rel_gpu(
-                        workspace.get_l2_arrival_mask_ptr(pool_block_idx),
-                        1ull << n_block_idx
-                    );
+                    ptx::red_add_rel(
+                        workspace.get_l2_full_count_ptr(ring_block_idx), 1u);
+
+                    // Increment L1 empty count for this physical slot (one per N block)
+                    ptx::red_add(
+                        workspace.get_l1_empty_count_ptr(ring_block_idx), 1u);
                 }
                 __syncwarp();
             } else {
+                // Increment L2 empty count for this physical slot (one per N block)
+                if (epilogue_warp_idx == 0 and cute::elect_one_sync()) {
+                    ptx::red_add(
+                        workspace.get_l2_empty_count_ptr(ring_block_idx), 1u);
+                }
+                __syncwarp();
+
                 DG_STATIC_ASSERT(STORE_BLOCK_M % 8 == 0, "Invalid store M");
                 constexpr uint32_t kNumRowsPerWarp = STORE_BLOCK_M / 8;
 
@@ -1178,7 +1210,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         if (m_idx_in_block >= valid_m)
                             break;
 
-                        const auto src_metadata = *workspace.get_token_src_metadata_ptr(m_idx + m_idx_in_block);
+                        const auto src_metadata = *workspace.get_token_src_metadata_ptr(pool_m_idx + m_idx_in_block);
                         const uint32_t dst_rank_idx = src_metadata.rank_idx;
                         const uint32_t dst_token_idx = src_metadata.token_idx;
                         const uint32_t dst_topk_idx = src_metadata.topk_idx;
