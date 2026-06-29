@@ -308,13 +308,13 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
     // Initialization
     // =====================================================================
     if (warp_idx == 0) {
-// Clean expert-count shared memory
-#pragma unroll
+        // Clean expert-count shared memory
+        #pragma unroll
         for (uint32_t i = lane_idx; i < kNumExperts; i += 32)
             ptx::st_shared(smem_expert_count + i, 0u);
     } else if (warp_idx == 1) {
-// Init dispatch m-barriers
-#pragma unroll
+        // Init dispatch m-barriers
+        #pragma unroll
         for (uint32_t i = lane_idx; i < kNumDispatchWarps; i += 32)
             dispatch_barriers[i]->init(1);
         cutlass::arch::fence_barrier_init();
@@ -327,7 +327,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
             // WGs), not just one WG's warps.
             constexpr uint32_t kNumWarpsPerEpilogueWG = kNumEpilogueWarps / kNumEpilogueWarpgroups;
             (void)kNumWarpsPerEpilogueWG;
-#pragma unroll
+            #pragma unroll
             for (uint32_t i = 0; i < kNumStages; ++i) {
                 // Two producer warps (A+SFA loader, B+SFB loader) each call
                 // `arrive_and_expect_tx` per stage, so init count must be 2.
@@ -336,13 +336,13 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                 // warps) → init = kNumEpilogueWarps.
                 empty_barriers[i]->init(kNumEpilogueWarps);
             }
-#pragma unroll
+            #pragma unroll
             for (uint32_t i = 0; i < kNumEpilogueWarps * 2; ++i)
                 combine_barriers[i]->init(1);
             // NOTE: order_barriers (OrderedSequenceBarrier) are unused in the cooperative
             // M-split path (the 2 WGs run the same tile in lockstep, not interleaved),
             // but the SMEM slots stay allocated; init them harmlessly.
-#pragma unroll
+            #pragma unroll
             for (uint32_t i = 0; i < 4; ++i)
                 order_barriers[i]->init(128);
         }
@@ -418,7 +418,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
         DG_STATIC_ASSERT(kNumTopk <= 32, "Invalid number of topk");
         constexpr uint32_t kNumActivateLanes = kNumTokensPerWarp * kNumTopk;
         const auto read_topk_idx             = [&](const auto& process) {
-#pragma unroll
+            #pragma unroll
             for (uint32_t i = (sm_idx * kNumDispatchWarps + warp_idx) * kNumTokensPerWarp;
                  i < num_tokens;
                  i += kNumSMs * kNumDispatchWarps * kNumTokensPerWarp) {
@@ -439,8 +439,8 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
         });
         ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
 
-// Stake out per-expert SM offsets via global atomic
-#pragma unroll
+        // Stake out per-expert SM offsets via global atomic
+        #pragma unroll
         for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads) {
             const uint64_t send_value = (1ull << 32) | static_cast<uint64_t>(smem_expert_count[i]);
             smem_expert_count[i]      = static_cast<uint32_t>(
@@ -464,7 +464,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
             });
 
         if (sm_idx == 0) {
-#pragma unroll
+            #pragma unroll
             for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads) {
                 const auto dst_rank_idx         = i / kNumExpertsPerRank;
                 const auto dst_local_expert_idx = i % kNumExpertsPerRank;
@@ -518,7 +518,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
 
             if (old_expert_idx != current_expert_idx) {
                 old_expert_idx = current_expert_idx;
-#pragma unroll
+                #pragma unroll
                 for (uint32_t i = 0; i < kNumRanksPerLane; ++i) {
                     const uint32_t j     = i * 32 + lane_idx;
                     stored_rank_count[i] = j < kNumRanks ? static_cast<uint32_t>(*workspace.get_expert_recv_count_ptr(j, current_expert_idx)) : 0;
@@ -528,7 +528,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
             // Round-robin rank selection (identical to SM100)
             uint32_t current_rank_in_expert_idx;
             uint32_t remaining[kNumRanksPerLane];
-#pragma unroll
+            #pragma unroll
             for (uint32_t i = 0; i < kNumRanksPerLane; ++i)
                 remaining[i] = stored_rank_count[i];
             uint32_t offset              = 0;
@@ -538,7 +538,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
             while (true) {
                 uint32_t num_actives_in_lane = 0;
                 uint32_t min_in_lane         = 0xffffffff;
-#pragma unroll
+                #pragma unroll
                 for (uint32_t i = 0; i < kNumRanksPerLane; ++i) {
                     num_actives_in_lane += remaining[i] > 0;
                     if (remaining[i] > 0)
@@ -552,7 +552,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                     const uint32_t slot_idx_in_round = slot_idx % num_active_ranks;
                     uint32_t num_seen_ranks          = 0;
                     current_rank_in_expert_idx       = 0;
-#pragma unroll
+                    #pragma unroll
                     for (uint32_t i = 0; i < kNumRanksPerLane; ++i) {
                         const uint32_t mask             = __ballot_sync(0xffffffff, remaining[i] > 0);
                         const uint32_t num_active_lanes = __popc(mask);
@@ -565,7 +565,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                 }
                 slot_idx -= num_round_tokens;
                 offset   += length;
-#pragma unroll
+                #pragma unroll
                 for (uint32_t i = 0; i < kNumRanksPerLane; ++i)
                     remaining[i] -= cute::min(remaining[i], length);
             }
@@ -593,7 +593,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                 current_rank_in_expert_idx);
             const auto local_sf_ptr          = l1_sf_buffer.get_base_ptr<float>();
             const uint32_t sf_pool_token_idx = expert_pool_block_offset * BLOCK_M + token_idx_in_expert;
-#pragma unroll
+            #pragma unroll
             for (uint32_t i = 0; i < math::constexpr_ceil_div(kNumSFFloats, 32u); ++i) {
                 const uint32_t j = i * 32 + lane_idx;
                 if (j < kNumSFFloats)
@@ -631,7 +631,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
 
         DG_STATIC_ASSERT(kNumSMs > 1, "Invalid SM count");
         if (sm_idx == 0) {
-#pragma unroll
+            #pragma unroll
             for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads)
                 *workspace.get_expert_send_count_ptr(i) = 0;
         } else {
@@ -925,12 +925,12 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                 float scale_a_0_lo, scale_a_1_lo;
 
                 if (block_phase == sched::BlockPhase::Linear1) {
-// Single per-128 K-block WGMMA group
-#pragma unroll
+                    // Single per-128 K-block WGMMA group
+                    #pragma unroll
                     for (uint32_t i = 0; i < kAccumPerThread; ++i)
                         ptx::warpgroup_fence_operand(accum[i]);
                     ptx::warpgroup_arrive();
-#pragma unroll
+                    #pragma unroll
                     for (uint32_t k = 0; k < BLOCK_K / WGMMA::K; ++k) {
                         // COOP N-split: A shared (a_row_off=0); this WG reads its
                         // own 128 B-cols (b_col_off).
@@ -946,7 +946,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                     scale_a_0_lo = ptx::ld_shared(smem_sfa[stage_idx] + sfa_row_off + r_0);
                     scale_a_1_lo = ptx::ld_shared(smem_sfa[stage_idx] + sfa_row_off + r_1);
 
-#pragma unroll
+                    #pragma unroll
                     for (uint32_t i = 0; i < kAccumPerThread; ++i)
                         ptx::warpgroup_fence_operand(accum[i]);
                     ptx::warpgroup_wait<0>();
@@ -976,7 +976,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                     const float sg1 = scale_a_1_lo * cur_gate_sf;
                     const float su0 = scale_a_0_lo * cur_up_sf;
                     const float su1 = scale_a_1_lo * cur_up_sf;
-#pragma unroll
+                    #pragma unroll
                     for (uint32_t i = 0; i < kAccumPerThread / 4; ++i) {
                         const float s0          = (i & 1u) ? su0 : sg0;
                         const float s1          = (i & 1u) ? su1 : sg1;
@@ -995,12 +995,12 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                         final_accum[i * 4 + 3] = __fmaf_rn(s1, accum[i * 4 + 3], final_accum[i * 4 + 3]);
                     }
                 } else {
-// L2: per-128 K — a single BLOCK_K=128 WGMMA group with one SFA (matching L1).
-#pragma unroll
+                    // L2: per-128 K — a single BLOCK_K=128 WGMMA group with one SFA (matching L1).
+                    #pragma unroll
                     for (uint32_t i = 0; i < kAccumPerThread; ++i)
                         ptx::warpgroup_fence_operand(accum[i]);
                     ptx::warpgroup_arrive();
-#pragma unroll
+                    #pragma unroll
                     for (uint32_t k = 0; k < BLOCK_K / WGMMA::K; ++k) {
                         // COOP N-split: A shared (a_row_off=0); this WG reads its
                         // own 128 B-cols (b_col_off).
@@ -1016,7 +1016,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                     scale_a_0_lo = ptx::ld_shared(smem_sfa[stage_idx] + sfa_row_off + r_0);
                     scale_a_1_lo = ptx::ld_shared(smem_sfa[stage_idx] + sfa_row_off + r_1);
 
-#pragma unroll
+                    #pragma unroll
                     for (uint32_t i = 0; i < kAccumPerThread; ++i)
                         ptx::warpgroup_fence_operand(accum[i]);
                     ptx::warpgroup_wait<0>();
@@ -1034,7 +1034,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                     // act-SF × weight-SF once (2 muls) → inner loop is pure FMA.
                     const float s0 = scale_a_0_lo * cur_l2_sf;
                     const float s1 = scale_a_1_lo * cur_l2_sf;
-#pragma unroll
+                    #pragma unroll
                     for (uint32_t i = 0; i < kAccumPerThread / 4; ++i) {
                         // FUSED multiply-add (1 rounding) to match m_grouped's FFMA promote
                         // — see the L1 path above for the bit-level justification.
@@ -1068,8 +1068,8 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                 // Per-row amax across all 8 pairs
                 float amax_r0 = 0.0f, amax_r1 = 0.0f;
 
-// Compute SwiGLU + per-pair amax
-#pragma unroll
+                // Compute SwiGLU + per-pair amax
+                #pragma unroll
                 for (uint32_t p = 0; p < kNumPairs; ++p) {
                     const uint32_t gate = 2 * p, up = 2 * p + 1;
 
@@ -1226,7 +1226,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                 constexpr uint32_t WG_OUT_BLOCK_N = L1WGMMA::N / 2; // 64 output cols/WG
                 const uint32_t wg_out_col_off     = epilogue_wg_idx * WG_OUT_BLOCK_N;
                 auto* smem_cd_l1_buf              = smem_cd_l1[cd_buf];
-#pragma unroll
+                #pragma unroll
                 for (uint32_t p = 0; p < kNumPairs; ++p) {
                     // Quantize: `q = clamp(val / y_s, ±448)` → e4m3 RN, matching the JIT
                     // quant kernel's `val / y_s` (true div.rn, line 122) + clamp + cvt.
@@ -1323,8 +1323,8 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                 // fp32-accumulate `L2_bf16*weight` per group → bf16, then sum groups).
                 // So here we scatter the RAW (unweighted) L2 output as bf16; the GEMM
                 // accumulator's single bf16 cast is the L2 GEMM's own bf16 output.
-// STSM into smem_cd_l2 (BF16). Reuse SM100 column-swizzle layout.
-#pragma unroll
+                // STSM into smem_cd_l2 (BF16). Reuse SM100 column-swizzle layout.
+                #pragma unroll
                 for (uint32_t i = 0; i < kAccumPerThread / 8; ++i) {
                     // Each i consumes 8 floats (one 16x256b chunk in SM100 terms).
                     // For SM90 WGMMA layout, 8 floats per i correspond to 2 chunks of 4 floats:
@@ -1366,7 +1366,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                 const uint32_t cols_per_lane     = WG_BLOCK_N / 16; // 8 cols per lane
                 static_assert(WG_BLOCK_N == 128, "Layout assumes WG_BLOCK_N=128");
 
-#pragma unroll
+                #pragma unroll
                 for (uint32_t j = 0; j < kNumRowsPerWarp; ++j) {
                     // N-split: both WGs cover all BLOCK_M rows (no row band offset).
                     const uint32_t tile_row = warp_idx_in_wg * 16 + j * 2 + row_in_warp_block;
@@ -1502,7 +1502,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
             // (matches ep_gather's ascending-topk intra-rank order + deep_ep's ascending-rank
             // cross order). `my_pos` = this slot's index in the sorted sequence.
             uint32_t my_pos = 0xffffffffu, base = 0;
-#pragma unroll
+            #pragma unroll
             for (uint32_t r = 0; r < kNumRanks; ++r) {
                 const uint32_t rmask = __ballot_sync(0xffffffffu, slot_active and slot_rank == r);
                 if (slot_active and slot_rank == r)
@@ -1515,7 +1515,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
             uint32_t seq_slot[kNumTopk];
             uint32_t seq_rank[kNumTopk];
             float    seq_weight[kNumTopk];
-#pragma unroll
+            #pragma unroll
             for (uint32_t p = 0; p < kNumTopk; ++p) {
                 const uint32_t hit = __ballot_sync(0xffffffffu, slot_active and my_pos == p);
                 const bool valid   = (p < num_active);
@@ -1556,11 +1556,11 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                             if (next_p < num_active) { load_pos(load_stage_idx ^ 1, next_p); ++next_p; }
                             combine_load_barriers[load_stage_idx]->wait(combine_phase);
                             const float wgt = seq_weight[p];
-#pragma unroll
+                            #pragma unroll
                             for (uint32_t j = 0; j < kNumUint4PerLane; ++j) {
                                 const auto uint4_values = combine_load_buffer[load_stage_idx][j * 32 + lane_idx];
                                 const auto bf16_values  = reinterpret_cast<const nv_bfloat162*>(&uint4_values);
-#pragma unroll
+                                #pragma unroll
                                 for (uint32_t l = 0; l < kNumElemsPerUint4; ++l) {
                                     const float2 f2 = __bfloat1622float2(bf16_values[l]);
                                     float2& g       = group_acc[j * kNumElemsPerUint4 + l];
@@ -1579,17 +1579,17 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                         }
                         // Rank-group boundary: ONE bf16 round per rank, fold into the
                         // cross-rank fp32 accumulator (ascending-rank order).
-#pragma unroll
+                        #pragma unroll
                         for (uint32_t j = 0; j < kW; ++j)
                             ptx::accumulate(cross[j], __float22bfloat162_rn(group_acc[j]));
                     }
                 }
 
-#pragma unroll
+                #pragma unroll
                 for (uint32_t j = 0; j < kNumUint4PerLane; ++j) {
                     uint4 casted;
                     auto casted_bf16 = reinterpret_cast<nv_bfloat162*>(&casted);
-#pragma unroll
+                    #pragma unroll
                     for (uint32_t l = 0; l < kNumElemsPerUint4; ++l)
                         casted_bf16[l] = __float22bfloat162_rn(cross[j * kNumElemsPerUint4 + l]);
 
