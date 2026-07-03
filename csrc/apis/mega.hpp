@@ -308,7 +308,8 @@ static void fp8_mega_moe(
     //   * `l2_arrival_mask` is uint64, with one bit per L1-output N-block. Each
     //     block spans 256 weight cols (= 128 post-SwiGLU cols), so
     //     `kNumL1BlockNs = 2*intermediate_hidden / 256 = intermediate_hidden / 128`
-    //     must be ≤ 64.
+    //     must be ≤ 64. SM90 L2 consumes the same mask per activation K-block,
+    //     because one L1 output block maps to one L2 BLOCK_K=128 slice.
     DG_HOST_ASSERT(hidden % 256 == 0 and intermediate_hidden % 128 == 0);
     DG_HOST_ASSERT(intermediate_hidden / 128 <= 64);
 
@@ -424,7 +425,8 @@ static void fp8_mega_moe_cooperative(
     //   * `l2_arrival_mask` is uint64, with one bit per L1-output N-block. Each
     //     block spans 256 weight cols (= 128 post-SwiGLU cols), so
     //     `kNumL1BlockNs = 2*intermediate_hidden / 256 = intermediate_hidden / 128`
-    //     must be ≤ 64.
+    //     must be ≤ 64. SM90 L2 consumes the same mask per activation K-block,
+    //     because one L1 output block maps to one L2 BLOCK_K=128 slice.
     DG_HOST_ASSERT(hidden % 256 == 0 and intermediate_hidden % 128 == 0);
     DG_HOST_ASSERT(intermediate_hidden / 128 <= 64);
 

@@ -75,6 +75,8 @@ public:
         return fmt::format(R"(
 // JIT cache key: bump this comment to invalidate the cache when
 // sm90_fp8_mega_moe_cooperative.cuh changes in a way the template args don't capture.
+// cooperative_v31_per_k_l2_ready: L2 A readiness is consumed per activation
+//   K-block, using one L1 output N-block bit per L2 BLOCK_K slice.
 // cooperative_v29_epgather_fma: intra-rank accumulate uses __fmaf_rn (1 rounding) to
 //   match ep_gather's Triton `acc += tmp.to(fp32)*w` (compiler-contracted to fma.rn.f32).
 //   v28 used 2-round fadd∘fmul → diverged 1 ULP only on ranks with ≥2 experts (residual

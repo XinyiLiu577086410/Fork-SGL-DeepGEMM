@@ -192,6 +192,11 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
     constexpr uint32_t kSwizzleCDMode = 128;
     constexpr uint32_t kGranK         = 128; // L1 acts SF, weights SF
     constexpr uint32_t kL2ActsSFGranK = 128; // L2 acts SF (per-128 K, matches DeepEP)
+    constexpr uint32_t kNumL1OutputBlockNs = L1_SHAPE_N / BLOCK_N;
+    constexpr uint32_t kNumL2ActKBlocks    = L2_SHAPE_K / BLOCK_K;
+    DG_STATIC_ASSERT(kNumL1OutputBlockNs == kNumL2ActKBlocks,
+                     "Each L1 output N block must map to one L2 activation K block");
+    DG_STATIC_ASSERT(kNumL1OutputBlockNs <= 64, "L2 arrival mask has one bit per L1 output N block");
 
     // =====================================================================
     // Shared memory layout
@@ -701,24 +706,26 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
 
             const uint32_t pool_block_idx = scheduler.get_current_pool_block_offset() + m_block_idx;
 
-            // Wait for the pool to be ready
+            // Wait for the L1 input pool to be ready. L2 readiness is finer:
+            // every L1 N block emits one 128-wide post-SwiGLU slice, exactly
+            // one L2 A K-block, so L2 waits per K-block inside the pipeline loop.
+            uint64_t* l2_arrival_mask_ptr = nullptr;
             if (block_phase == sched::BlockPhase::Linear1) {
                 const auto ptr      = workspace.get_l1_arrival_count_ptr(pool_block_idx);
                 const auto expected = scheduler.template get_valid_m<false>();
                 while (ptx::ld_acq(ptr) != expected)
                     ;
             } else {
-                const auto ptr = workspace.get_l2_arrival_mask_ptr(pool_block_idx);
-                // Each L1 N block sets one bit; total bits = L1_SHAPE_N / BLOCK_N.
-                constexpr uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N;
-                const uint64_t expected          = (kNumL1BlockNs >= 64)
-                                                       ? ~0ull
-                                                       : ((1ull << kNumL1BlockNs) - 1ull);
-                while (ptx::ld_acq_gpu(ptr) != expected)
-                    ;
+                l2_arrival_mask_ptr = workspace.get_l2_arrival_mask_ptr(pool_block_idx);
             }
 
             for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
+                if (block_phase == sched::BlockPhase::Linear2) {
+                    const uint64_t expected_bit = 1ull << k_block_idx;
+                    while ((ptx::ld_acq_gpu(l2_arrival_mask_ptr) & expected_bit) == 0)
+                        ;
+                }
+
                 empty_barriers[stage_idx]->wait(phase ^ 1);
 
                 if (cute::elect_one_sync()) {
@@ -855,10 +862,11 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
             const uint32_t cd_buf = pos % kNumCDStages;
             const uint32_t n_idx  = n_block_idx * BLOCK_N;
 
-            // Flush any deferred L1 store BEFORE starting an L2 tile: the L2 loader
-            // spins on the arrival mask, so the last L1 tile's store must complete
-            // and its mask bit be published before L2 begins (scheduler emits all L1
-            // blocks of a wave, then all L2 blocks, so this fires at the transition).
+            // Flush any deferred L1 store BEFORE starting an L2 tile: the last
+            // L1 output slice in the wave still has a pending TMA store, and L2
+            // per-K readiness must not observe its mask bit before the store lands.
+            // Scheduler emits all L1 blocks of a wave, then all L2 blocks, so this
+            // fires at the transition.
             if (block_phase == sched::BlockPhase::Linear2 and l1_store_pending) {
                 ptx::tma_store_wait<0>();
                 ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
