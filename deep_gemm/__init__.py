@@ -84,6 +84,7 @@ except ImportError:
 from .mega import (
     SymmBuffer,
     get_symm_buffer_for_mega_moe,
+    make_sm90_mega_moe_timeline_buffer,
     transform_weights_for_mega_moe,
     transform_weights_for_mega_moe_sm90,
     fp8_fp4_mega_moe,

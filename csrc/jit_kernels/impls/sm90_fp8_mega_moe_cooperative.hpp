@@ -2,6 +2,8 @@
 
 #include <torch/python.h>
 #include <cstdlib>
+#include <cstdint>
+#include <limits>
 #include <string>
 
 #include "../../jit/compiler.hpp"
@@ -16,6 +18,8 @@
 #include "../heuristics/sm90_mega_moe.hpp"
 
 namespace deep_gemm {
+
+static constexpr int kSM90MegaMoETimelineRecordWords = 12;
 
 // ============================================================================
 // SM90 (Hopper) FP8 MegaMoE host runtime — cooperative kernel
@@ -66,6 +70,9 @@ public:
         CUtensorMap tensor_map_l2_acts_sf;
         CUtensorMap tensor_map_l2_weights;
         const float* l2_weights_sf;
+        uint64_t* timeline_buffer;
+        uint32_t timeline_capacity;
+        int32_t timeline_filter_sm;
 
         // Launch configs
         LaunchArgs launch_args;
@@ -75,6 +82,15 @@ public:
         return fmt::format(R"(
 // JIT cache key: bump this comment to invalidate the cache when
 // sm90_fp8_mega_moe_cooperative.cuh changes in a way the template args don't capture.
+// cooperative_v34_math_gap_timeline: add fine-grained Math WG scopes for setup,
+//   per-K iteration, pre/post MMA, WGMMA issue/wait, SFA load, and loop advance
+//   to attribute the previously blank portions inside math_block.
+// cooperative_v33_scope_timeline: extend the optional HBM timeline with role
+//   scopes for dispatch, A/B loader blocks, math MMA/accum, L1/L2 epilogue,
+//   and combine so Perfetto has a near-continuous kernel lifecycle view.
+// cooperative_v32_hbm_timeline: optional HBM event buffer timeline trace for
+//   in-kernel L1/L2 readiness, A TMA issue, math barrier wait, and L1 store/mask
+//   publish points. Disabled by default via a compile-time bool specialization.
 // cooperative_v31_per_k_l2_ready: L2 A readiness is consumed per activation
 //   K-block, using one L1 output N-block bit per L2 BLOCK_K slice.
 // cooperative_v29_epgather_fma: intra-rank accumulate uses __fmaf_rn (1 rounding) to
@@ -200,7 +216,7 @@ static void __instantiate_kernel() {{
         {}, {}, {},
         {}, {},
         {},
-        {}, {}
+        {}, {}, {}
     >);
 }};
 )",
@@ -216,7 +232,8 @@ static void __instantiate_kernel() {{
     args.launch_args.grid_dim.first, args.num_ranks,
     to_string(args.activation_clamp),
     args.fast_math ? "true" : "false",
-    args.config.l2_nmajor_schedule ? "true" : "false");
+    args.config.l2_nmajor_schedule ? "true" : "false",
+    args.timeline_buffer != nullptr ? "true" : "false");
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
@@ -233,7 +250,10 @@ static void __instantiate_kernel() {{
             args.tensor_map_l2_acts,
             args.tensor_map_l2_acts_sf,
             args.tensor_map_l2_weights,
-            args.l2_weights_sf
+            args.l2_weights_sf,
+            args.timeline_buffer,
+            args.timeline_capacity,
+            args.timeline_filter_sm
         ));
     }
 };
@@ -251,7 +271,8 @@ static void sm90_fp8_mega_moe_cooperative(
     const int& num_tokens, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
     const float& activation_clamp,
-    const bool& fast_math
+    const bool& fast_math,
+    const std::optional<torch::Tensor>& timeline_buffer
 ) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
@@ -318,6 +339,21 @@ static void sm90_fp8_mega_moe_cooperative(
     if (cumulative_local_expert_recv_stats.has_value())
         cumulative_local_expert_recv_stats_ptr = cumulative_local_expert_recv_stats->data_ptr<int>();
 
+    uint64_t* timeline_buffer_ptr = nullptr;
+    uint32_t timeline_capacity = 0;
+    if (timeline_buffer.has_value()) {
+        DG_HOST_ASSERT(timeline_buffer->scalar_type() == torch::kInt64);
+        DG_HOST_ASSERT(timeline_buffer->is_cuda());
+        DG_HOST_ASSERT(timeline_buffer->is_contiguous());
+        DG_HOST_ASSERT(timeline_buffer->dim() == 2);
+        DG_HOST_ASSERT(timeline_buffer->size(1) == kSM90MegaMoETimelineRecordWords);
+        DG_HOST_ASSERT(timeline_buffer->size(0) >= 2);
+        const auto capacity = timeline_buffer->size(0) - 1;
+        DG_HOST_ASSERT(capacity <= std::numeric_limits<uint32_t>::max());
+        timeline_buffer_ptr = reinterpret_cast<uint64_t*>(timeline_buffer->data_ptr<int64_t>());
+        timeline_capacity = static_cast<uint32_t>(capacity);
+    }
+
     // Launch
     const auto num_sms = device_runtime->get_num_sms();
     const SM90FP8MegaMoECooperativeRuntime::Args args = {
@@ -341,6 +377,9 @@ static void sm90_fp8_mega_moe_cooperative(
         .tensor_map_l2_acts_sf = tensor_map_l2_acts_sf,
         .tensor_map_l2_weights = tensor_map_l2_weights,
         .l2_weights_sf = l2_weights_sf.data_ptr<float>(),
+        .timeline_buffer = timeline_buffer_ptr,
+        .timeline_capacity = timeline_capacity,
+        .timeline_filter_sm = get_env<int>("DG_SM90_MEGAMOE_TIMELINE_FILTER_SM", 0),
         .launch_args = LaunchArgs(num_sms, config.num_dispatch_threads + config.num_non_epilogue_threads + config.num_epilogue_threads,
                                   config.smem_size, config.cluster_size)
     };

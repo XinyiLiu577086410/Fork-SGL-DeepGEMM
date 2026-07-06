@@ -444,3 +444,577 @@ new/per-K     tokens=1: 127.2 us
   `0.8 us`，约 `0.6%`，不足以说明有实质端到端收益。
 - 因此当前更准确的说法是：per-K readiness 明确降低了 L2 K0 局部等待，但端到端
   kernel 性能在该 4 卡 H200 shape 下没有显著提升。
+
+### 2026-07-06：SM90 MegaMoE HBM timeline trace 第一版
+
+目标：做一个轻量、可直接落地的 kernel 内 timeline 机制，用 HBM event buffer
+记录关键生产/消费点，替代反复改 cycle counter 的临时插桩。
+
+实现：
+
+- Python helper：`deep_gemm.make_sm90_mega_moe_timeline_buffer(num_events)` 分配
+  `(num_events + 1, 12)` 的 CUDA `int64` buffer。第 0 行是 device 侧 atomic
+  counter，后续每行是一条事件。
+- API：`deep_gemm.fp8_mega_moe(..., timeline_buffer=None)` 和
+  `deep_gemm.fp8_mega_moe_cooperative(..., timeline_buffer=None)` 末尾新增可选参数。
+  不传 buffer 时走正式路径；传 buffer 时 JIT 生成 `kEnableTimeline=true` 的
+  trace specialization。
+- 默认只记录 `SM0`，避免 event 量过大；可用
+  `DG_SM90_MEGAMOE_TIMELINE_FILTER_SM=-1` 记录所有 SM，或设成具体 SM id。
+- 后处理脚本：`scripts/decode_sm90_megamoe_timeline.py`，支持输出 CSV、
+  Chrome/Perfetto trace JSON 和 begin/end duration summary。
+
+第一版事件点：
+
+```text
+l1_ready_wait_begin/end
+l2_mask_wait_begin/end
+a_load_tma_issue
+b_load_tma_issue
+a_full_barrier_wait_begin/end
+l1_store_issue
+l1_store_prev_wait_begin/end
+l1_store_final_wait_begin/end
+l2_mask_publish
+```
+
+典型用法：
+
+```python
+timeline = deep_gemm.make_sm90_mega_moe_timeline_buffer(1 << 20)
+deep_gemm.fp8_mega_moe(
+    y, l1_weights, l2_weights, sym_buffer,
+    cumulative_local_expert_recv_stats=cum_stats,
+    timeline_buffer=timeline,
+)
+torch.cuda.synchronize()
+torch.save(timeline.cpu(), "sm90_megamoe_timeline.pt")
+```
+
+后处理：
+
+```bash
+python scripts/decode_sm90_megamoe_timeline.py \
+  sm90_megamoe_timeline.pt \
+  --csv sm90_megamoe_timeline.csv \
+  --chrome-json sm90_megamoe_timeline.json \
+  --summary-json sm90_megamoe_timeline.summary.json
+```
+
+注意：
+
+- timestamp 来自 `%globaltimer`，脚本默认按 Hopper 上常见的 `1000 ticks/us`
+  转换。
+- `a_full_barrier_wait` 是 math WG 对 full barrier 的等待，不单独声称为 A-only；
+  需要结合同一 tile 的 `a_load_tma_issue`、`l2_mask_wait` 和 B-loader后续事件做归因。
+- 第一版没有单独记录 SFA TMA issue；如果下一步要精确区分 A/SFA/B 贡献，应补
+  SFA issue event。
+
+#### 远端 smoke 验证
+
+机器：`ssh root@REDACTED-H200-HOST`，4 张 H200。
+
+为了不污染远端已有的 `/root/DeepGEMM` 脏工作区，本次同步到独立目录：
+
+```bash
+/root/DeepGEMM-timeline-dev
+```
+
+关键步骤：
+
+```bash
+cd /root/DeepGEMM-timeline-dev
+source /root/dg-venv/bin/activate
+DG_FORCE_BUILD=1 pip install -e . --no-build-isolation
+```
+
+需要重新 build 的原因：`csrc/jit_kernels/impls/sm90_fp8_mega_moe_cooperative.hpp`
+属于 `_C` 扩展的一部分；只同步 Python/header 不够，否则 JIT wrapper 仍来自旧
+`.so`。
+
+单卡 smoke：
+
+```bash
+CUDA_VISIBLE_DEVICES=0 \
+EP_DISABLE_GIN=1 FLASHINFER_DISABLE_VERSION_CHECK=1 \
+DG_JIT_CACHE_DIR=/root/dg_jit_cache_timeline_dev_smoke \
+python scripts/run_sm90_megamoe_timeline_smoke.py \
+  --tokens 1 --hidden 4096 --intermediate-hidden 2048 \
+  --topk 1 --experts 1 \
+  --output /root/DeepGEMM-timeline-dev/sm90_megamoe_timeline_smoke.pt
+```
+
+结果：
+
+```text
+no_timeline_ok elapsed=3.332s y_absmax=58.000000
+timeline_ok    elapsed=2.437s events=198 diff=0.000000
+```
+
+解码：
+
+```text
+decoded 198 events (raw_count=198, capacity=262144, truncated=False)
+a_full_barrier_wait  count=64  avg=0.504 us  p99=3.552 us
+l1_ready_wait        count=1   avg=6.048 us
+l1_store_final_wait  count=1   avg=0.288 us
+```
+
+4 卡 smoke：
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3 \
+EP_DISABLE_GIN=1 FLASHINFER_DISABLE_VERSION_CHECK=1 \
+DG_JIT_CACHE_DIR=/root/dg_jit_cache_timeline_dev_smoke_4gpu \
+torchrun --standalone --nproc-per-node=4 \
+  scripts/run_sm90_megamoe_timeline_smoke.py \
+  --tokens 1 --hidden 4096 --intermediate-hidden 2048 \
+  --topk 1 --experts 4 \
+  --output /root/DeepGEMM-timeline-dev/sm90_megamoe_timeline_smoke_4gpu.pt
+```
+
+结果：
+
+```text
+rank=0 world=4
+no_timeline_ok elapsed=2.365s y_absmax=58.000000
+timeline_ok    elapsed=2.488s events=198 diff=0.000000
+```
+
+解码：
+
+```text
+decoded 198 events (raw_count=198, capacity=262144, truncated=False)
+a_full_barrier_wait  count=64  avg=5.220 us  p99=154.432 us
+l1_ready_wait        count=1   avg=265.024 us
+l1_store_final_wait  count=1   avg=0.256 us
+```
+
+默认 `DG_SM90_MEGAMOE_TIMELINE_FILTER_SM=0` 在该小 shape 下只抓到 L1 block。
+用 `SM16` 抓 L2 block 验证 `l2_mask_wait`：
+
+```bash
+DG_SM90_MEGAMOE_TIMELINE_FILTER_SM=16 \
+CUDA_VISIBLE_DEVICES=0 \
+EP_DISABLE_GIN=1 FLASHINFER_DISABLE_VERSION_CHECK=1 \
+DG_JIT_CACHE_DIR=/root/dg_jit_cache_timeline_dev_smoke \
+python scripts/run_sm90_megamoe_timeline_smoke.py \
+  --tokens 1 --hidden 4096 --intermediate-hidden 2048 \
+  --topk 1 --experts 1 \
+  --output /root/DeepGEMM-timeline-dev/sm90_megamoe_timeline_smoke_sm16.pt
+```
+
+结果：
+
+```text
+timeline_ok elapsed=0.011s events=128 diff=0.000000
+decoded 128 events (raw_count=128, capacity=262144, truncated=False)
+a_full_barrier_wait  count=32  avg=2.636 us  p99=32.736 us
+l2_mask_wait         count=16  avg=2.678 us  p99=35.456 us
+```
+
+### 2026-07-06：timeline scope v2，覆盖 kernel 生命周期
+
+目的：上一版 timeline 主要是关键等待点和 TMA issue 点，Perfetto 上会出现大段空白。
+这版补 begin/end scope，让每条 role lane 更接近完整 kernel 生命周期：
+
+- Dispatch warp：`dispatch_setup` / `dispatch_pull` / `dispatch_cleanup`。
+- A-loader：`a_loader_block`，内部嵌套 `l1_ready_wait` / `l2_mask_wait`、
+  `a_loader_empty_wait`、`a_load_tma_issue`。
+- B-loader：`b_loader_block`，内部嵌套 `b_loader_empty_wait`、`b_load_tma_issue`。
+- Math WG：`math_block`，K-loop 内拆 `a_full_barrier_wait`、`math_mma`、
+  `math_accum`。
+- Epilogue：按 block phase 拆 `l1_epilogue` / `l2_epilogue`，并保留
+  `l1_store_issue`、`l1_store_prev_wait`、`l1_store_final_wait`、`l2_mask_publish`。
+- Combine：`combine` 粗 scope 覆盖 combine 前 NVLink barrier 到写回 `y`。
+
+实现位置：
+
+```text
+deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe_cooperative.cuh
+scripts/decode_sm90_megamoe_timeline.py
+csrc/jit_kernels/impls/sm90_fp8_mega_moe_cooperative.hpp  # cooperative_v33_scope_timeline
+```
+
+本地校验：
+
+```bash
+git diff --check
+python3 -m py_compile scripts/decode_sm90_megamoe_timeline.py \
+  scripts/run_sm90_megamoe_timeline_smoke.py
+python3 scripts/decode_sm90_megamoe_timeline.py \
+  ncu_profiles/sm90_megamoe_timeline/sm90_megamoe_timeline_smoke.pt \
+  --summary-json /tmp/sm90_megamoe_timeline_old.summary.json
+```
+
+远端机器：`root@REDACTED-H200-HOST`，测试目录：
+
+```text
+/root/DeepGEMM-timeline-dev
+/root/dg-venv/bin/python
+```
+
+同步代码：
+
+```bash
+rsync -avR -e 'ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null' \
+  deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe_cooperative.cuh \
+  csrc/jit_kernels/impls/sm90_fp8_mega_moe_cooperative.hpp \
+  scripts/decode_sm90_megamoe_timeline.py \
+  root@REDACTED-H200-HOST:/root/DeepGEMM-timeline-dev/
+```
+
+重编：
+
+```bash
+cd /root/DeepGEMM-timeline-dev
+DG_FORCE_BUILD=1 /root/dg-venv/bin/python -m pip install -e . --no-build-isolation
+```
+
+单卡 SM0 smoke：
+
+```bash
+cd /root/DeepGEMM-timeline-dev
+rm -rf /root/dg_jit_cache_timeline_v33_smoke
+CUDA_VISIBLE_DEVICES=0 \
+DG_JIT_CACHE_DIR=/root/dg_jit_cache_timeline_v33_smoke \
+/root/dg-venv/bin/python scripts/run_sm90_megamoe_timeline_smoke.py \
+  --output /root/DeepGEMM-timeline-dev/sm90_megamoe_scope_timeline_smoke.pt \
+  --timeline-events 1048576
+
+/root/dg-venv/bin/python scripts/decode_sm90_megamoe_timeline.py \
+  /root/DeepGEMM-timeline-dev/sm90_megamoe_scope_timeline_smoke.pt \
+  --csv /root/DeepGEMM-timeline-dev/sm90_megamoe_scope_timeline_smoke.csv \
+  --chrome-json /root/DeepGEMM-timeline-dev/sm90_megamoe_scope_timeline_smoke.json \
+  --summary-json /root/DeepGEMM-timeline-dev/sm90_megamoe_scope_timeline_smoke.summary.json
+```
+
+结果：
+
+```text
+no_timeline_ok elapsed=2.317s y_absmax=58.000000
+timeline_ok    elapsed=2.574s events=610 diff=0.000000
+decoded 610 events (raw_count=610, capacity=1048576, truncated=False)
+```
+
+关键 scope：
+
+```text
+dispatch_setup      count=2   avg=2.432 us
+dispatch_pull       count=2   avg=6.848 us
+dispatch_cleanup    count=2   avg=124.080 us
+a_loader_block      count=1   avg=93.792 us
+b_loader_block      count=1   avg=94.208 us
+math_block          count=2   avg=105.712 us
+math_mma            count=64  avg=0.658 us
+math_accum          count=64  avg=0.554 us
+l1_epilogue         count=2   avg=7.200 us
+combine             count=2   avg=21.024 us
+```
+
+单卡 SM16 smoke（抓 L2 block）：
+
+```bash
+cd /root/DeepGEMM-timeline-dev
+CUDA_VISIBLE_DEVICES=0 \
+DG_SM90_MEGAMOE_TIMELINE_FILTER_SM=16 \
+DG_JIT_CACHE_DIR=/root/dg_jit_cache_timeline_v33_smoke \
+/root/dg-venv/bin/python scripts/run_sm90_megamoe_timeline_smoke.py \
+  --output /root/DeepGEMM-timeline-dev/sm90_megamoe_scope_timeline_sm16.pt \
+  --timeline-events 1048576
+
+/root/dg-venv/bin/python scripts/decode_sm90_megamoe_timeline.py \
+  /root/DeepGEMM-timeline-dev/sm90_megamoe_scope_timeline_sm16.pt \
+  --csv /root/DeepGEMM-timeline-dev/sm90_megamoe_scope_timeline_sm16.csv \
+  --chrome-json /root/DeepGEMM-timeline-dev/sm90_megamoe_scope_timeline_sm16.json \
+  --summary-json /root/DeepGEMM-timeline-dev/sm90_megamoe_scope_timeline_sm16.summary.json
+```
+
+结果：
+
+```text
+timeline_ok elapsed=0.011s events=348 diff=0.000000
+decoded 348 events (raw_count=348, capacity=1048576, truncated=False)
+l2_mask_wait  count=16  avg=2.950 us  p99=38.560 us
+l2_epilogue   count=2   avg=0.976 us
+math_mma      count=32  avg=0.617 us
+math_accum    count=32  avg=0.464 us
+```
+
+本地回传文件：
+
+```text
+ncu_profiles/sm90_megamoe_timeline/sm90_megamoe_scope_timeline_smoke.pt
+ncu_profiles/sm90_megamoe_timeline/sm90_megamoe_scope_timeline_smoke.csv
+ncu_profiles/sm90_megamoe_timeline/sm90_megamoe_scope_timeline_smoke.json
+ncu_profiles/sm90_megamoe_timeline/sm90_megamoe_scope_timeline_smoke.summary.json
+ncu_profiles/sm90_megamoe_timeline/sm90_megamoe_scope_timeline_sm16.pt
+ncu_profiles/sm90_megamoe_timeline/sm90_megamoe_scope_timeline_sm16.csv
+ncu_profiles/sm90_megamoe_timeline/sm90_megamoe_scope_timeline_sm16.json
+ncu_profiles/sm90_megamoe_timeline/sm90_megamoe_scope_timeline_sm16.summary.json
+```
+
+### 2026-07-06：4 卡 GLM5.1 shape timeline sweep
+
+目的：用 scope timeline v2 跑真实一点的 4 卡形状，观察 token=512/1024/4096
+下各 WG role 的生命周期覆盖。
+
+测试配置：
+
+```text
+机器: root@REDACTED-H200-HOST
+目录: /root/DeepGEMM-timeline-dev
+venv: /root/dg-venv/bin/python
+ranks=4
+hidden=4096
+intermediate_hidden=2048
+experts=256
+topk=6
+tokens=512 1024 4096
+activation=swiglu
+activation_clamp=10.0
+fast_math=True
+timeline_filter_sm=0
+```
+
+环境：
+
+```bash
+export CUDA_VISIBLE_DEVICES=0,1,2,3
+export TORCH_SYMM_MEM_DISABLE_MULTICAST=1
+export NVSHMEM_IBGDA_ENABLE=0
+export NVSHMEM_DISABLE_IBGDA=1
+export EP_DISABLE_GIN=1
+export DG_SM90_MOE_KERNEL=cooperative
+export DG_SM90_MEGAMOE_TIMELINE_FILTER_SM=0
+export DG_JIT_CACHE_DIR=/root/dg_jit_cache_timeline_v33_glm51_4gpu
+```
+
+新增脚本：
+
+```text
+scripts/run_sm90_megamoe_timeline_sweep.py
+```
+
+脚本保存每个 rank 的裁剪后 timeline buffer，避免把整个 capacity 写盘。
+
+运行命令：
+
+```bash
+cd /root/DeepGEMM-timeline-dev
+mkdir -p timeline_glm51_4gpu_20260706_warm
+torchrun --standalone --nproc-per-node=4 \
+  scripts/run_sm90_megamoe_timeline_sweep.py \
+  --tokens 512 1024 4096 \
+  --hidden 4096 \
+  --intermediate-hidden 2048 \
+  --experts 256 \
+  --topk 6 \
+  --timeline-events 1048576 \
+  --output-dir /root/DeepGEMM-timeline-dev/timeline_glm51_4gpu_20260706_warm \
+  --activation-clamp 10.0 \
+  2>&1 | tee /root/DeepGEMM-timeline-dev/timeline_glm51_4gpu_20260706_warm/run.log
+```
+
+注意：第一轮 cold/JIT timeline trace 的 `dispatch_pull` 会被各 rank JIT 编译耗时不同
+造成的 kernel 入口偏斜污染；正式使用同一个热 JIT cache 复跑后的 `_warm` 目录。
+
+正确性和事件数：
+
+```text
+tokens=512:
+  rank0 events=7686 diff=0
+  rank1 events=7424 diff=0
+  rank2 events=7424 diff=0
+  rank3 events=7424 diff=0
+
+tokens=1024:
+  rank0..3 events=14832 diff=0
+
+tokens=4096:
+  rank0 events=46578 diff=0
+  rank1 events=46648 diff=0
+  rank2 events=46910 diff=0
+  rank3 events=46980 diff=0
+```
+
+正式不带 timeline benchmark：
+
+```bash
+python tests/bench_mega_moe_sm90.py \
+  --num-processes 4 \
+  --batches 512 1024 4096 \
+  --hidden 4096 \
+  --intermediate-hidden 2048 \
+  --num-experts 256 \
+  --num-topk 6 \
+  --activation-clamp 10.0 \
+  --num-tests 30
+```
+
+结果：
+
+```text
+tokens= 512  recv= 3056  experts=64    493.2 us  311.9 TFLOPS  3367 GB/s
+tokens=1024  recv= 6202  experts=64    808.6 us  386.1 TFLOPS  2118 GB/s
+tokens=4096  recv=24347  experts=64   1997.3 us  613.6 TFLOPS  1006 GB/s
+```
+
+本地回传目录：
+
+```text
+ncu_profiles/sm90_megamoe_timeline/timeline_glm51_4gpu_20260706_warm/
+```
+
+该目录包含每个 token/rank 的 `.pt`、`.csv`、Perfetto `.json`、`.summary.json`，
+以及 `run.log`、`bench.log`。
+
+## 2026-07-06 Math WG 空白 timeline 细分
+
+目的：Perfetto 中 Math WG 的 `a_full_barrier`、`math_mma`、`math_accum` 之间仍有约
+40% 的未标注空白。补充更细的 Math WG scope，尽量覆盖每个 K iteration 的生命周期。
+
+新增事件：
+
+```text
+math_setup
+math_k_iter
+math_pre_mma
+math_mma_issue
+math_sfa_load
+math_mma_wait
+math_post_mma
+math_loop_advance
+```
+
+对应代码：
+
+```text
+deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe_cooperative.cuh
+scripts/decode_sm90_megamoe_timeline.py
+csrc/jit_kernels/impls/sm90_fp8_mega_moe_cooperative.hpp
+```
+
+注意：这组事件是细粒度归因 trace，不用于端到端性能判断。每个 K iteration 多写多条
+HBM event，`math_mma` 本身会被 profile 开销放大。端到端性能仍应看无 timeline
+benchmark，粗粒度占比应优先看上一节 warm trace。
+
+远端测试机器：
+
+```text
+ssh root@REDACTED-H200-HOST
+repo: /root/DeepGEMM-timeline-dev
+venv: /root/dg-venv
+```
+
+同步、编译：
+
+```bash
+rsync changed files to /root/DeepGEMM-timeline-dev
+cd /root/DeepGEMM-timeline-dev
+DG_FORCE_BUILD=1 /root/dg-venv/bin/python -m pip install -e . --no-build-isolation
+```
+
+4 卡 GLM5.1 shape warm trace：
+
+```bash
+cd /root/DeepGEMM-timeline-dev
+mkdir -p timeline_glm51_4gpu_20260706_mathgap_warm
+CUDA_VISIBLE_DEVICES=0,1,2,3 \
+TORCH_SYMM_MEM_DISABLE_MULTICAST=1 \
+NVSHMEM_IBGDA_ENABLE=0 \
+NVSHMEM_DISABLE_IBGDA=1 \
+EP_DISABLE_GIN=1 \
+DG_SM90_MOE_KERNEL=cooperative \
+DG_SM90_MEGAMOE_TIMELINE_FILTER_SM=0 \
+DG_JIT_CACHE_DIR=/root/dg_jit_cache_timeline_v34_mathgap_glm51_4gpu \
+/root/dg-venv/bin/torchrun --standalone --nproc-per-node=4 \
+  scripts/run_sm90_megamoe_timeline_sweep.py \
+  --tokens 512 1024 4096 \
+  --hidden 4096 \
+  --intermediate-hidden 2048 \
+  --experts 256 \
+  --topk 6 \
+  --timeline-events 262144 \
+  --output-dir /root/DeepGEMM-timeline-dev/timeline_glm51_4gpu_20260706_mathgap_warm \
+  --activation-clamp 10.0
+```
+
+正确性和事件数：
+
+```text
+tokens=512:
+  rank0 events=18950 diff=0
+  rank1 events=18240 diff=0
+  rank2 events=18240 diff=0
+  rank3 events=18240 diff=0
+
+tokens=1024:
+  rank0..3 events=36464 diff=0
+
+tokens=4096:
+  rank0 events=114626 diff=0
+  rank1 events=114700 diff=0
+  rank2 events=115410 diff=0
+  rank3 events=115484 diff=0
+```
+
+decode：
+
+```bash
+for f in timeline_glm51_4gpu_20260706_mathgap_warm/glm51_t*_rank*.pt; do
+  base=${f%.pt}
+  /root/dg-venv/bin/python scripts/decode_sm90_megamoe_timeline.py "$f" \
+    --csv "${base}.csv" \
+    --chrome-json "${base}.json" \
+    --summary-json "${base}.summary.json"
+done
+```
+
+所有 rank/token 的 `unmatched_begins=0`、`unmatched_ends=0`。
+
+三组 token 的 rank 平均耗时：
+
+```text
+tokens=512:
+  math_k_iter             7.266 us
+  a_full_barrier_wait     0.394 us
+  math_pre_mma            0.314 us
+  math_mma                2.991 us
+  math_mma_issue          0.481 us
+  math_sfa_load           0.462 us
+  math_mma_wait           0.429 us
+  math_post_mma           0.431 us
+  math_accum              0.481 us
+  math_loop_advance       0.341 us
+
+tokens=1024:
+  math_k_iter             8.443 us
+  a_full_barrier_wait     0.446 us
+  math_pre_mma            0.380 us
+  math_mma                3.416 us
+  math_mma_issue          0.547 us
+  math_sfa_load           0.522 us
+  math_mma_wait           0.482 us
+  math_post_mma           0.491 us
+  math_accum              0.537 us
+  math_loop_advance       0.408 us
+
+tokens=4096:
+  math_k_iter             7.395 us
+  a_full_barrier_wait     0.387 us
+  math_pre_mma            0.320 us
+  math_mma                3.022 us
+  math_mma_issue          0.489 us
+  math_sfa_load           0.463 us
+  math_mma_wait           0.433 us
+  math_post_mma           0.438 us
+  math_accum              0.494 us
+  math_loop_advance       0.356 us
+```
+
+本地回传目录：
+
+```text
+ncu_profiles/sm90_megamoe_timeline/timeline_glm51_4gpu_20260706_mathgap_warm/
+```

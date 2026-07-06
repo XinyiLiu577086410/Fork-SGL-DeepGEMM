@@ -13,6 +13,21 @@ except Exception as exception:
 
 from .. import _C
 
+SM90_MEGAMOE_TIMELINE_RECORD_WORDS = 12
+
+
+def make_sm90_mega_moe_timeline_buffer(num_events: int = 1 << 20) -> torch.Tensor:
+    """Allocate a CUDA HBM event buffer for the SM90 MegaMoE timeline trace.
+
+    Row 0 stores the device-side event counter. Rows 1..N store fixed-width
+    event records decoded by ``scripts/decode_sm90_megamoe_timeline.py``.
+    """
+    return torch.zeros(
+        (num_events + 1, SM90_MEGAMOE_TIMELINE_RECORD_WORDS),
+        dtype=torch.int64,
+        device='cuda',
+    )
+
 
 class SymmBuffer:
     def __init__(self, group: dist.ProcessGroup,
@@ -166,7 +181,8 @@ def fp8_mega_moe(y: torch.Tensor,
                  recipe: Tuple[int, int, int] = (128, 128, 128),
                  activation: str = 'swiglu',
                  activation_clamp: Optional[float] = None,
-                 fast_math: bool = True):
+                 fast_math: bool = True,
+                 timeline_buffer: Optional[torch.Tensor] = None):
     """SM90 (Hopper) MegaMoE entry point.
 
     Expects FP8 e4m3 weights and block-(128, 128) float scale factors. Backed by
@@ -186,7 +202,8 @@ def fp8_mega_moe(y: torch.Tensor,
         sym_buffer.num_experts, sym_buffer.num_topk,
         recipe,
         activation, activation_clamp,
-        fast_math
+        fast_math,
+        timeline_buffer
     )
 
 
@@ -198,7 +215,8 @@ def fp8_mega_moe_cooperative(y: torch.Tensor,
                              recipe: Tuple[int, int, int] = (128, 128, 128),
                              activation: str = 'swiglu',
                              activation_clamp: Optional[float] = None,
-                             fast_math: bool = True):
+                             fast_math: bool = True,
+                             timeline_buffer: Optional[torch.Tensor] = None):
     """SM90 MegaMoE — explicit cooperative kernel entry (BLOCK_M=64, BLOCK_N=256,
     two warpgroups N-split one tile and share the activation load). Identical to
     :func:`fp8_mega_moe`; kept as a named entry for A/B tests.
@@ -213,5 +231,6 @@ def fp8_mega_moe_cooperative(y: torch.Tensor,
         sym_buffer.num_experts, sym_buffer.num_topk,
         recipe,
         activation, activation_clamp,
-        fast_math
+        fast_math,
+        timeline_buffer
     )
