@@ -167,6 +167,9 @@ def load_records(path: Path):
         raise ValueError("timeline tensor must have at least two rows")
 
     count = int(tensor[0, 0].item())
+    sample_stride = int(tensor[0, 1].item()) if tensor.size(1) > 1 else 1
+    if sample_stride <= 0:
+        sample_stride = 1
     capacity = tensor.size(0) - 1
     num_records = min(count, capacity)
     truncated = count > capacity
@@ -193,7 +196,7 @@ def load_records(path: Path):
             "payload": int(row[11]),
         })
     records.sort(key=lambda rec: (rec["timestamp"], rec["slot"]))
-    return records, count, capacity, truncated
+    return records, count, capacity, truncated, sample_stride
 
 
 def record_key(base, rec):
@@ -398,7 +401,7 @@ def main():
                         help="Timestamp ticks per microsecond. Hopper globaltimer is normally 1000.")
     args = parser.parse_args()
 
-    records, raw_count, capacity, truncated = load_records(args.input)
+    records, raw_count, capacity, truncated, sample_stride = load_records(args.input)
     summary, unmatched_begins, unmatched_ends = summarize(records, args.ticks_per_us)
 
     if args.csv:
@@ -409,6 +412,7 @@ def main():
         args.summary_json.write_text(json.dumps({
             "raw_count": raw_count,
             "capacity": capacity,
+            "sample_stride": sample_stride,
             "decoded_count": len(records),
             "truncated": truncated,
             "unmatched_begins": unmatched_begins,
@@ -416,7 +420,10 @@ def main():
             "summary": summary,
         }, indent=2))
 
-    print(f"decoded {len(records)} events (raw_count={raw_count}, capacity={capacity}, truncated={truncated})")
+    print(
+        f"decoded {len(records)} events "
+        f"(raw_count={raw_count}, capacity={capacity}, "
+        f"sample_stride={sample_stride}, truncated={truncated})")
     if unmatched_begins or unmatched_ends:
         print(f"unmatched begin/end: begins={unmatched_begins}, ends={unmatched_ends}")
     for name, stats in summary.items():

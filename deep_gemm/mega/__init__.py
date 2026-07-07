@@ -16,17 +16,25 @@ from .. import _C
 SM90_MEGAMOE_TIMELINE_RECORD_WORDS = 12
 
 
-def make_sm90_mega_moe_timeline_buffer(num_events: int = 1 << 20) -> torch.Tensor:
+def make_sm90_mega_moe_timeline_buffer(num_events: int = 1 << 20,
+                                       sample_stride: int = 1) -> torch.Tensor:
     """Allocate a CUDA HBM event buffer for the SM90 MegaMoE timeline trace.
 
     Row 0 stores the device-side event counter. Rows 1..N store fixed-width
     event records decoded by ``scripts/decode_sm90_megamoe_timeline.py``.
+    ``sample_stride`` deterministically samples K-loop tile events:
+    block/global scopes are always kept, while per-K pipeline events are kept
+    when ``k_block_idx % sample_stride == 0``.
     """
-    return torch.zeros(
+    assert num_events > 0
+    assert sample_stride > 0
+    buffer = torch.zeros(
         (num_events + 1, SM90_MEGAMOE_TIMELINE_RECORD_WORDS),
         dtype=torch.int64,
         device='cuda',
     )
+    buffer[0, 1] = sample_stride
+    return buffer
 
 
 class SymmBuffer:

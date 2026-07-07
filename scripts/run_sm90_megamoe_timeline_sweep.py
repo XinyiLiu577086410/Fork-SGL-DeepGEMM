@@ -23,6 +23,8 @@ def main():
     parser.add_argument("--topk", type=int, default=6)
     parser.add_argument("--experts", type=int, default=256)
     parser.add_argument("--timeline-events", type=int, default=1 << 20)
+    parser.add_argument("--timeline-sample-stride", type=int, default=1,
+                        help="Keep every block/global scope, and sample K-loop tile events where k_block_idx %% stride == 0.")
     parser.add_argument("--output-dir", default="sm90_megamoe_timeline_sweep")
     parser.add_argument("--activation-clamp", default="10.0")
     parser.add_argument("--fast-math", type=int, default=1)
@@ -68,7 +70,8 @@ def main():
             f"timeline_sweep world={world} tokens={args.tokens} hidden={hidden} "
             f"ih={intermediate_hidden} experts={num_experts} topk={num_topk} "
             f"activation_clamp={activation_clamp} fast_math={bool(args.fast_math)} "
-            f"timeline_events={args.timeline_events}",
+            f"timeline_events={args.timeline_events} "
+            f"timeline_sample_stride={args.timeline_sample_stride}",
             flush=True,
         )
     dist.barrier()
@@ -143,7 +146,10 @@ def main():
         no_timeline_s = time.time() - start
 
         dist.barrier()
-        timeline = deep_gemm.make_sm90_mega_moe_timeline_buffer(args.timeline_events)
+        timeline = deep_gemm.make_sm90_mega_moe_timeline_buffer(
+            args.timeline_events,
+            sample_stride=args.timeline_sample_stride,
+        )
         start = time.time()
         y1 = run_once(num_tokens, timeline)
         torch.cuda.synchronize()

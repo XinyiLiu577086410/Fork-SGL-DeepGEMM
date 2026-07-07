@@ -20,6 +20,7 @@
 namespace deep_gemm {
 
 static constexpr int kSM90MegaMoETimelineRecordWords = 12;
+static constexpr int kSM90MegaMoETimelineSmemBytes = 16 * 1024;
 
 // ============================================================================
 // SM90 (Hopper) FP8 MegaMoE host runtime — cooperative kernel
@@ -82,6 +83,16 @@ public:
         return fmt::format(R"(
 // JIT cache key: bump this comment to invalidate the cache when
 // sm90_fp8_mega_moe_cooperative.cuh changes in a way the template args don't capture.
+// cooperative_v37_k_tile_timeline_sampling: timeline header word1 is now a
+//   per-K-loop tile sample stride. Block/global scopes are retained for every
+//   M/N block, while only K-tile pipeline events are kept when
+//   k_block_idx % stride == 0.
+// cooperative_v36_smem_timeline_ring: timeline events are first staged in a
+//   per-warp SMEM ring buffer and flushed to the HBM event buffer in batches,
+//   reducing global atomics/stores versus per-event direct HBM logging.
+// cooperative_v35_pool_block_timeline_sampling: old timeline header word1 carried
+//   a pool-block sample stride; selected pool blocks kept complete L1/L2 dataflow
+//   events while global lifecycle events were always retained.
 // cooperative_v34_math_gap_timeline: add fine-grained Math WG scopes for setup,
 //   per-K iteration, pre/post MMA, WGMMA issue/wait, SFA load, and loop advance
 //   to attribute the previously blank portions inside math_block.
@@ -354,6 +365,19 @@ static void sm90_fp8_mega_moe_cooperative(
         timeline_capacity = static_cast<uint32_t>(capacity);
     }
 
+    auto kernel_config = config;
+    if (timeline_buffer_ptr != nullptr) {
+        DG_HOST_ASSERT(SM90ArchSpec::smem_capacity > kSM90MegaMoETimelineSmemBytes);
+        const auto [num_stages, base_smem_size] = get_pipeline_config_for_mega_moe_sm90(
+            SM90ArchSpec::smem_capacity - kSM90MegaMoETimelineSmemBytes,
+            num_experts, hidden,
+            config.block_m, config.block_n, config.block_k,
+            config.num_dispatch_threads / 32, config.num_epilogue_threads / 32,
+            /*cd_stages=*/2);
+        kernel_config.num_stages = num_stages;
+        kernel_config.smem_size = base_smem_size + kSM90MegaMoETimelineSmemBytes;
+    }
+
     // Launch
     const auto num_sms = device_runtime->get_num_sms();
     const SM90FP8MegaMoECooperativeRuntime::Args args = {
@@ -363,7 +387,7 @@ static void sm90_fp8_mega_moe_cooperative(
         .num_ranks = num_ranks,
         .activation_clamp = activation_clamp,
         .fast_math = fast_math,
-        .config = config,
+        .config = kernel_config,
         .y = y.data_ptr(),
         .cumulative_local_expert_recv_stats = cumulative_local_expert_recv_stats_ptr,
         .num_tokens = num_tokens,
@@ -380,8 +404,8 @@ static void sm90_fp8_mega_moe_cooperative(
         .timeline_buffer = timeline_buffer_ptr,
         .timeline_capacity = timeline_capacity,
         .timeline_filter_sm = get_env<int>("DG_SM90_MEGAMOE_TIMELINE_FILTER_SM", 0),
-        .launch_args = LaunchArgs(num_sms, config.num_dispatch_threads + config.num_non_epilogue_threads + config.num_epilogue_threads,
-                                  config.smem_size, config.cluster_size)
+        .launch_args = LaunchArgs(num_sms, kernel_config.num_dispatch_threads + kernel_config.num_non_epilogue_threads + kernel_config.num_epilogue_threads,
+                                  kernel_config.smem_size, kernel_config.cluster_size)
     };
     const auto code = SM90FP8MegaMoECooperativeRuntime::generate(args);
     const auto runtime = compiler->build("sm90_fp8_mega_moe_cooperative", code);

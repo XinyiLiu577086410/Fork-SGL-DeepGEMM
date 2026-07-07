@@ -452,15 +452,19 @@ new/per-K     tokens=1: 127.2 us
 
 实现：
 
-- Python helper：`deep_gemm.make_sm90_mega_moe_timeline_buffer(num_events)` 分配
-  `(num_events + 1, 12)` 的 CUDA `int64` buffer。第 0 行是 device 侧 atomic
-  counter，后续每行是一条事件。
+- Python helper：`deep_gemm.make_sm90_mega_moe_timeline_buffer(num_events, sample_stride=1)`
+  分配 `(num_events + 1, 12)` 的 CUDA `int64` buffer。第 0 行是 header：
+  word0 是 device 侧 atomic counter，word1 是 K-loop tile 级确定性采样 stride；
+  后续每行是一条事件。
 - API：`deep_gemm.fp8_mega_moe(..., timeline_buffer=None)` 和
   `deep_gemm.fp8_mega_moe_cooperative(..., timeline_buffer=None)` 末尾新增可选参数。
   不传 buffer 时走正式路径；传 buffer 时 JIT 生成 `kEnableTimeline=true` 的
   trace specialization。
 - 默认只记录 `SM0`，避免 event 量过大；可用
   `DG_SM90_MEGAMOE_TIMELINE_FILTER_SM=-1` 记录所有 SM，或设成具体 SM id。
+- 当前 `sample_stride` 语义：全局生命周期和每个 M/N block 外层 scope 总是保留；
+  K-loop 内部流水事件仅在 `k_block_idx % sample_stride == 0` 时保留。这样
+  Perfetto 上不会丢 block 生命周期，同时 K tile 细节不会全部铺满。
 - 后处理脚本：`scripts/decode_sm90_megamoe_timeline.py`，支持输出 CSV、
   Chrome/Perfetto trace JSON 和 begin/end duration summary。
 
@@ -481,7 +485,7 @@ l2_mask_publish
 典型用法：
 
 ```python
-timeline = deep_gemm.make_sm90_mega_moe_timeline_buffer(1 << 20)
+timeline = deep_gemm.make_sm90_mega_moe_timeline_buffer(1 << 20, sample_stride=8)
 deep_gemm.fp8_mega_moe(
     y, l1_weights, l2_weights, sym_buffer,
     cumulative_local_expert_recv_stats=cum_stats,
@@ -1017,4 +1021,372 @@ tokens=4096:
 
 ```text
 ncu_profiles/sm90_megamoe_timeline/timeline_glm51_4gpu_20260706_mathgap_warm/
+```
+
+## 2026-07-06 SMEM ring timeline buffer
+
+目的：保留现有 `DG_SM90_MEGAMOE_TIMELINE_FILTER_SM` 的 SM 级过滤，同时减少
+每条 timeline event 直接写 HBM、做 global atomic 的开销。
+
+实现：
+
+```text
+event -> per-warp SMEM ring -> batched HBM timeline buffer
+```
+
+- 每个 warp 有独立 SMEM ring segment，避免不同 role/warp 争抢同一个 SMEM 队列。
+- 每个 warp ring 容量为 8 条 event；满 8 条时由该 warp 批量 flush 到 HBM。
+- flush 时只做一次 global `atomicAdd` 来 reserve 连续 HBM slots，然后把 8 条以内
+  fixed-width records 写入 HBM timeline buffer。
+- role 分支结束时每个 warp 再 flush 一次，保证尾部不足 8 条的 events 不丢。
+- SMEM ring 只在 `timeline_buffer != None` 的 JIT specialization 中启用；正式无
+  timeline 路径不增加 SMEM。
+- timeline specialization 额外预留 16KB dynamic SMEM；host 侧必要时减少
+  `num_stages` 来保证总 SMEM 不超过 SM90 capacity。
+- K-loop tile 级 `sample_stride` 逻辑发生在 `%globaltimer` 和 SMEM 写入前。
+
+修改位置：
+
+```text
+deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe_cooperative.cuh
+csrc/jit_kernels/impls/sm90_fp8_mega_moe_cooperative.hpp
+```
+
+远端 smoke：
+
+```bash
+cd /root/DeepGEMM-timeline-dev
+CUDA_VISIBLE_DEVICES=0 \
+TORCH_SYMM_MEM_DISABLE_MULTICAST=1 \
+NVSHMEM_IBGDA_ENABLE=0 \
+NVSHMEM_DISABLE_IBGDA=1 \
+EP_DISABLE_GIN=1 \
+DG_SM90_MOE_KERNEL=cooperative \
+DG_JIT_CACHE_DIR=/root/dg_jit_cache_timeline_v36_smem_ring \
+/root/dg-venv/bin/python scripts/run_sm90_megamoe_timeline_smoke.py \
+  --tokens 1 \
+  --hidden 4096 \
+  --intermediate-hidden 2048 \
+  --topk 1 \
+  --experts 1 \
+  --timeline-events 4096 \
+  --timeline-sample-stride 1 \
+  --output timeline_smem_ring_smoke/smoke.pt
+```
+
+结果：
+
+```text
+rank=0 world=1
+timeline_helper=True
+no_timeline_ok elapsed=3.060s y_absmax=58.000000
+timeline_ok elapsed=7.182s events=1510 diff=0.000000
+saved=/root/DeepGEMM-timeline-dev/timeline_smem_ring_smoke/smoke.pt
+```
+
+decode：
+
+```bash
+/root/dg-venv/bin/python scripts/decode_sm90_megamoe_timeline.py \
+  timeline_smem_ring_smoke/smoke.pt \
+  --csv timeline_smem_ring_smoke/smoke.csv \
+  --chrome-json timeline_smem_ring_smoke/smoke.json \
+  --summary-json timeline_smem_ring_smoke/smoke.summary.json
+```
+
+结果：
+
+```text
+decoded 1510 events (raw_count=1510, capacity=4096, sample_stride=1, truncated=False)
+unmatched_begins=0
+unmatched_ends=0
+```
+
+另跑 `tokens=128, --timeline-sample-stride 2`，正确性和 decode metadata 正常：
+
+```text
+timeline_ok elapsed=0.012s events=1510 diff=0.000000
+decoded 1510 events (raw_count=1510, capacity=8192, sample_stride=2, truncated=False)
+unmatched_begins=0
+unmatched_ends=0
+```
+
+## 2026-07-06 GLM5.1 4-GPU stride timeline sweep, v36 old semantics
+
+目的：
+
+- 用当时的 pool-block 级 `sample_stride=8` 验证大 shape trace 可读性和完整性。
+- 保持单 SM 过滤：`DG_SM90_MEGAMOE_TIMELINE_FILTER_SM=0`。
+- 保留 L1/L2 tile 从 loader、barrier、MMA、epilogue 到 combine/cleanup 的完整事件链。
+
+注意：这轮 sweep 使用的是 v36 旧采样语义：`pool_block_idx % stride == 0` 时保留
+整个 block 的所有 K-loop 事件。该语义已在 v37 修正为 K-loop tile 级采样，因此这轮
+结果不应用来判断新 stride trace 的可读性。
+
+shape：
+
+```text
+tokens = 512, 1024, 4096
+hidden = 4096
+intermediate_hidden = 2048
+experts = 256
+topk = 6
+world_size = 4
+timeline_events = 65536
+timeline_sample_stride = 8
+```
+
+远端：
+
+```text
+ssh root@REDACTED-H200-HOST
+repo = /root/DeepGEMM-timeline-dev
+venv = /root/dg-venv
+```
+
+先同步本地代码并重建：
+
+```bash
+rsync -avR -e 'ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null' \
+  MEGAMOE_SM90_DEV.md \
+  csrc/jit_kernels/impls/sm90_fp8_mega_moe_cooperative.hpp \
+  deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe_cooperative.cuh \
+  deep_gemm/mega/__init__.py \
+  scripts/decode_sm90_megamoe_timeline.py \
+  scripts/run_sm90_megamoe_timeline_smoke.py \
+  scripts/run_sm90_megamoe_timeline_sweep.py \
+  root@REDACTED-H200-HOST:/root/DeepGEMM-timeline-dev/
+
+ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@REDACTED-H200-HOST \
+  'cd /root/DeepGEMM-timeline-dev && \
+   DG_FORCE_BUILD=1 /root/dg-venv/bin/python -m pip install -e . --no-build-isolation'
+```
+
+正式 sweep 前先用同样参数跑一轮 cold/warmup，让 JIT cache 建好；正式结果使用同一个
+`DG_JIT_CACHE_DIR` 的第二轮：
+
+```bash
+cd /root/DeepGEMM-timeline-dev
+CUDA_VISIBLE_DEVICES=0,1,2,3 \
+TORCH_SYMM_MEM_DISABLE_MULTICAST=1 \
+NVSHMEM_IBGDA_ENABLE=0 \
+NVSHMEM_DISABLE_IBGDA=1 \
+EP_DISABLE_GIN=1 \
+DG_SM90_MOE_KERNEL=cooperative \
+DG_SM90_MEGAMOE_TIMELINE_FILTER_SM=0 \
+DG_JIT_CACHE_DIR=/root/dg_jit_cache_timeline_v36_smem_ring_glm5_stride8_4gpu \
+/root/dg-venv/bin/torchrun --standalone --nproc-per-node=4 \
+  scripts/run_sm90_megamoe_timeline_sweep.py \
+  --tokens 512 1024 4096 \
+  --hidden 4096 \
+  --intermediate-hidden 2048 \
+  --experts 256 \
+  --topk 6 \
+  --timeline-events 65536 \
+  --timeline-sample-stride 8 \
+  --output-dir /root/DeepGEMM-timeline-dev/timeline_glm5_4gpu_smem_ring_stride8_20260706 \
+  --activation-clamp 10.0 \
+  2>&1 | tee /root/DeepGEMM-timeline-dev/timeline_glm5_4gpu_smem_ring_stride8_20260706/run.log
+```
+
+正式 sweep 结果：
+
+```text
+tokens  rank  no_timeline  timeline   events  diff
+512     0     0.009348s    0.004578s  11258   0.000000
+512     1     0.009347s    0.004574s   5992   0.000000
+512     2     0.009246s    0.004578s   9128   0.000000
+512     3     0.009247s    0.004590s   9128   0.000000
+1024    0     0.001401s    0.006020s   5992   0.000000
+1024    1     0.001403s    0.006020s   5992   0.000000
+1024    2     0.001403s    0.006015s   5992   0.000000
+1024    3     0.001401s    0.006017s   5992   0.000000
+4096    0     0.002303s    0.018077s  38298   0.000000
+4096    1     0.002301s    0.018092s  13684   0.000000
+4096    2     0.002301s    0.018088s  20370   0.000000
+4096    3     0.002301s    0.018081s  24142   0.000000
+```
+
+decode：
+
+```bash
+cd /root/DeepGEMM-timeline-dev
+for f in timeline_glm5_4gpu_smem_ring_stride8_20260706/glm51_t*_rank*.pt; do
+  base=${f%.pt}
+  /root/dg-venv/bin/python scripts/decode_sm90_megamoe_timeline.py "$f" \
+    --csv "${base}.csv" \
+    --chrome-json "${base}.json" \
+    --summary-json "${base}.summary.json"
+done
+```
+
+decode 检查：
+
+```text
+12/12 summary files decoded
+sample_stride = 8 for all files
+truncated = False for all files
+max raw_count = 38298
+timeline_events = 65536 at collection time
+saved .pt files are compacted before decode, so decoded capacity equals raw_count
+```
+
+本地回传目录：
+
+```text
+ncu_profiles/sm90_megamoe_timeline/timeline_glm5_4gpu_smem_ring_stride8_20260706/
+```
+
+## 2026-07-06 timeline sampling v37：改为 K-loop tile stride
+
+问题：
+
+- v36 的 `sample_stride` 在 `tl::emit()` 内按 `pool_block_idx % stride` gate。
+- 这等价于在 `(m, n, k)` 外面套了一层 pool/M-block 采样：某个 block 一旦被采中，
+  该 block 内所有 K-loop tile 事件都会被记录；未采中的 block 连外层 scope 也不显示。
+- 这不符合 Perfetto 可读性目标：我们希望每个 M/N block 大 scope 都能看到，只有
+  K-loop 内部流水细节按 tile stride 均匀抽样。
+
+修正：
+
+```text
+global/block scope events: always keep
+K-loop tile events: keep only when k_block_idx % sample_stride == 0
+```
+
+代码位置：
+
+```text
+deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe_cooperative.cuh
+```
+
+新增 `tl::is_k_tile_scope(event)`，只对这些 K-loop 内部事件应用 stride gate：
+
+```text
+l2_mask_wait
+a_load_tma_issue
+b_load_tma_issue
+a_full_barrier_wait
+a_loader_empty_wait
+b_loader_empty_wait
+math_k_iter
+math_pre_mma
+math_mma
+math_mma_issue
+math_sfa_load
+math_mma_wait
+math_post_mma
+math_accum
+math_loop_advance
+```
+
+这些外层/控制面事件不再被 stride 过滤：
+
+```text
+dispatch_setup / dispatch_pull / dispatch_cleanup
+a_loader_block / b_loader_block / math_block
+l1_ready_wait
+l1_store_issue / l1_store_prev_wait / l1_store_final_wait
+l2_mask_publish
+l1_epilogue / l2_epilogue
+combine
+math_setup
+```
+
+JIT cache key bump：
+
+```text
+cooperative_v37_k_tile_timeline_sampling
+```
+
+下一次验证需要用新的 JIT cache 重新跑 GLM5 sweep；v36 的
+`timeline_glm5_4gpu_smem_ring_stride8_20260706` 结果属于旧 pool-block 采样语义。
+
+## 2026-07-06 GLM5.1 4-GPU K-tile stride timeline sweep, v37
+
+目的：
+
+- 重新跑 GLM5.1 四卡 sweep，验证 v37 的 K-loop tile stride 采样语义。
+- `sample_stride=8`：每个 M/N block 外层 scope 全量保留，K-loop 内部事件只保留
+  `k_block_idx = 0, 8, 16, 24, ...`。
+
+shape：
+
+```text
+tokens = 512, 1024, 4096
+hidden = 4096
+intermediate_hidden = 2048
+experts = 256
+topk = 6
+world_size = 4
+timeline_events = 262144
+timeline_sample_stride = 8
+```
+
+正式命令：
+
+```bash
+cd /root/DeepGEMM-timeline-dev
+CUDA_VISIBLE_DEVICES=0,1,2,3 \
+TORCH_SYMM_MEM_DISABLE_MULTICAST=1 \
+NVSHMEM_IBGDA_ENABLE=0 \
+NVSHMEM_DISABLE_IBGDA=1 \
+EP_DISABLE_GIN=1 \
+DG_SM90_MOE_KERNEL=cooperative \
+DG_SM90_MEGAMOE_TIMELINE_FILTER_SM=0 \
+DG_JIT_CACHE_DIR=/root/dg_jit_cache_timeline_v37_k_tile_stride8_4gpu \
+/root/dg-venv/bin/torchrun --standalone --nproc-per-node=4 \
+  scripts/run_sm90_megamoe_timeline_sweep.py \
+  --tokens 512 1024 4096 \
+  --hidden 4096 \
+  --intermediate-hidden 2048 \
+  --experts 256 \
+  --topk 6 \
+  --timeline-events 262144 \
+  --timeline-sample-stride 8 \
+  --output-dir /root/DeepGEMM-timeline-dev/timeline_glm5_4gpu_k_tile_stride8_20260706 \
+  --activation-clamp 10.0 \
+  2>&1 | tee /root/DeepGEMM-timeline-dev/timeline_glm5_4gpu_k_tile_stride8_20260706/run.log
+```
+
+结果：
+
+```text
+tokens  rank  no_timeline  timeline   events  diff
+512     0     0.008894s    0.003279s   2654   0.000000
+512     1     0.008954s    0.003294s   2560   0.000000
+512     2     0.008790s    0.003294s   2560   0.000000
+512     3     0.008839s    0.003290s   2560   0.000000
+1024    0     0.001443s    0.006027s   5104   0.000000
+1024    1     0.001439s    0.006026s   5104   0.000000
+1024    2     0.001443s    0.006026s   5104   0.000000
+1024    3     0.001442s    0.006026s   5104   0.000000
+4096    0     0.002281s    0.016262s  16010   0.000000
+4096    1     0.002277s    0.016262s  16028   0.000000
+4096    2     0.002282s    0.016257s  16122   0.000000
+4096    3     0.002279s    0.016262s  16140   0.000000
+```
+
+decode 检查：
+
+```text
+12/12 summary files decoded
+sample_stride = 8 for all files
+truncated = False for all files
+max raw_count = 16140
+```
+
+采样语义抽查：
+
+```text
+file = glm51_t4096_rank0.csv
+K-loop tile event k_block values = [0, 8, 16, 24]
+math_block_begin count = 200
+unique math block scopes = 200
+```
+
+本地回传目录：
+
+```text
+ncu_profiles/sm90_megamoe_timeline/timeline_glm5_4gpu_k_tile_stride8_20260706/
 ```

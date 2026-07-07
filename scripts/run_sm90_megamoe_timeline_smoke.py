@@ -16,6 +16,8 @@ def main():
     parser.add_argument("--topk", type=int, default=1)
     parser.add_argument("--experts", type=int, default=1)
     parser.add_argument("--timeline-events", type=int, default=1 << 18)
+    parser.add_argument("--timeline-sample-stride", type=int, default=1,
+                        help="Keep every block/global scope, and sample K-loop tile events where k_block_idx %% stride == 0.")
     parser.add_argument("--output", default="sm90_megamoe_timeline_smoke.pt")
     args = parser.parse_args()
 
@@ -117,7 +119,10 @@ def main():
         )
 
     load_inputs()
-    timeline = deep_gemm.make_sm90_mega_moe_timeline_buffer(args.timeline_events)
+    timeline = deep_gemm.make_sm90_mega_moe_timeline_buffer(
+        args.timeline_events,
+        sample_stride=args.timeline_sample_stride,
+    )
     y1 = torch.empty((num_tokens, hidden), dtype=torch.bfloat16, device="cuda")
     start = time.time()
     deep_gemm.fp8_mega_moe(
