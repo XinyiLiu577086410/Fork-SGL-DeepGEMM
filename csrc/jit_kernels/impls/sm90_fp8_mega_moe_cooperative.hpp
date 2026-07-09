@@ -83,6 +83,12 @@ public:
         return fmt::format(R"(
 // JIT cache key: bump this comment to invalidate the cache when
 // sm90_fp8_mega_moe_cooperative.cuh changes in a way the template args don't capture.
+// cooperative_v40_restore_math_k_iter_timeline: restore the Math WG
+//   math_k_iter scope while keeping lower-level math gap events suppressed.
+// cooperative_v39_restore_epilogue_timeline: keep compact Math WG events but
+//   restore separate L1/L2 epilogue scopes and epilogue store/mask detail events.
+// cooperative_v38_compact_math_timeline: Math WG timeline keeps only
+//   full_barrier_wait and math_mma; fine-grained math gap events are suppressed.
 // cooperative_v37_k_tile_timeline_sampling: timeline header word1 is now a
 //   per-K-loop tile sample stride. Block/global scopes are retained for every
 //   M/N block, while only K-tile pipeline events are kept when

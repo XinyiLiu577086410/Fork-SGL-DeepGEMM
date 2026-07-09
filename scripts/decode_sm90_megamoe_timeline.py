@@ -17,8 +17,8 @@ EVENT_NAMES = {
     3: "l2_mask_wait_begin",
     4: "l2_mask_wait_end",
     5: "a_load_tma_issue",
-    6: "a_full_barrier_wait_begin",
-    7: "a_full_barrier_wait_end",
+    6: "full_barrier_wait_begin",
+    7: "full_barrier_wait_end",
     8: "l1_store_issue",
     9: "l1_store_prev_wait_begin",
     10: "l1_store_prev_wait_end",
@@ -70,6 +70,14 @@ EVENT_NAMES = {
     56: "math_loop_advance_end",
 }
 
+SUPPRESSED_EVENT_IDS = {
+    29, 30,                # math_block wrapper
+    33, 34,                # math_accum, now merged into math_mma
+    41, 42, 45, 46,
+    47, 48, 49, 50, 51, 52,
+    53, 54, 55, 56,        # fine-grained math gap events
+}
+
 ROLE_NAMES = {
     1: "a_loader",
     2: "b_loader",
@@ -88,7 +96,7 @@ PHASE_NAMES = {
 BEGIN_TO_BASE = {
     "l1_ready_wait_begin": "l1_ready_wait",
     "l2_mask_wait_begin": "l2_mask_wait",
-    "a_full_barrier_wait_begin": "a_full_barrier_wait",
+    "full_barrier_wait_begin": "full_barrier_wait",
     "l1_store_prev_wait_begin": "l1_store_prev_wait",
     "l1_store_final_wait_begin": "l1_store_final_wait",
     "dispatch_setup_begin": "dispatch_setup",
@@ -117,7 +125,7 @@ BEGIN_TO_BASE = {
 END_TO_BASE = {
     "l1_ready_wait_end": "l1_ready_wait",
     "l2_mask_wait_end": "l2_mask_wait",
-    "a_full_barrier_wait_end": "a_full_barrier_wait",
+    "full_barrier_wait_end": "full_barrier_wait",
     "l1_store_prev_wait_end": "l1_store_prev_wait",
     "l1_store_final_wait_end": "l1_store_final_wait",
     "dispatch_setup_end": "dispatch_setup",
@@ -177,6 +185,8 @@ def load_records(path: Path):
     records = []
     for slot, row in enumerate(tensor[1:1 + num_records].tolist()):
         event_id = int(row[1])
+        if event_id in SUPPRESSED_EVENT_IDS:
+            continue
         records.append({
             "slot": slot,
             "timestamp": int(row[0]),

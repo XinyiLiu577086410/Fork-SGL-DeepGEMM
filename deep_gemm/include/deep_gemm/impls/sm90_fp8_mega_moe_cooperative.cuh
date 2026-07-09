@@ -42,8 +42,8 @@ enum Event : uint32_t {
     kL2MaskWaitBegin        = 3,
     kL2MaskWaitEnd          = 4,
     kALoadTMAIssue          = 5,
-    kAFullBarrierWaitBegin  = 6,
-    kAFullBarrierWaitEnd    = 7,
+    kFullBarrierWaitBegin   = 6,
+    kFullBarrierWaitEnd     = 7,
     kL1StoreIssue           = 8,
     kL1StorePrevWaitBegin   = 9,
     kL1StorePrevWaitEnd     = 10,
@@ -109,8 +109,8 @@ __device__ __forceinline__ bool is_k_tile_scope(const Event event) {
         case kL2MaskWaitBegin:
         case kL2MaskWaitEnd:
         case kALoadTMAIssue:
-        case kAFullBarrierWaitBegin:
-        case kAFullBarrierWaitEnd:
+        case kFullBarrierWaitBegin:
+        case kFullBarrierWaitEnd:
         case kBLoadTMAIssue:
         case kALoaderEmptyWaitBegin:
         case kALoaderEmptyWaitEnd:
@@ -122,6 +122,32 @@ __device__ __forceinline__ bool is_k_tile_scope(const Event event) {
         case kMathAccumEnd:
         case kMathKIterBegin:
         case kMathKIterEnd:
+        case kMathPreMmaBegin:
+        case kMathPreMmaEnd:
+        case kMathMmaIssueBegin:
+        case kMathMmaIssueEnd:
+        case kMathSfaLoadBegin:
+        case kMathSfaLoadEnd:
+        case kMathMmaWaitBegin:
+        case kMathMmaWaitEnd:
+        case kMathPostMmaBegin:
+        case kMathPostMmaEnd:
+        case kMathLoopAdvanceBegin:
+        case kMathLoopAdvanceEnd:
+            return true;
+        default:
+            return false;
+    }
+}
+
+__device__ __forceinline__ bool is_suppressed_timeline_event(const Event event) {
+    switch (event) {
+        case kMathBlockBegin:
+        case kMathBlockEnd:
+        case kMathAccumBegin:
+        case kMathAccumEnd:
+        case kMathSetupBegin:
+        case kMathSetupEnd:
         case kMathPreMmaBegin:
         case kMathPreMmaEnd:
         case kMathMmaIssueBegin:
@@ -227,6 +253,8 @@ __device__ __forceinline__ void emit(uint64_t* timeline_buffer,
                                      const uint32_t payload = 0) {
     if constexpr (kEnableTimeline) {
         if (timeline_buffer == nullptr or timeline_capacity == 0)
+            return;
+        if (is_suppressed_timeline_event(event))
             return;
         if (timeline_filter_sm >= 0 and sm_idx != static_cast<uint32_t>(timeline_filter_sm))
             return;
@@ -1346,7 +1374,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                 if (warp_idx_in_wg == 0 and lane_idx == 0)
                     tl::emit<kEnableTimeline>(
                         timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kAFullBarrierWaitBegin, sm_idx, warp_idx, tl::kRoleMath,
+                        tl::kFullBarrierWaitBegin, sm_idx, warp_idx, tl::kRoleMath,
                         block_phase, local_expert_idx, pool_block_idx,
                         m_block_idx, n_block_idx, k_block_idx,
                         (epilogue_wg_idx << 16) | stage_idx);
@@ -1354,7 +1382,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                 if (warp_idx_in_wg == 0 and lane_idx == 0)
                     tl::emit<kEnableTimeline>(
                         timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kAFullBarrierWaitEnd, sm_idx, warp_idx, tl::kRoleMath,
+                        tl::kFullBarrierWaitEnd, sm_idx, warp_idx, tl::kRoleMath,
                         block_phase, local_expert_idx, pool_block_idx,
                         m_block_idx, n_block_idx, k_block_idx,
                         (epilogue_wg_idx << 16) | stage_idx);
@@ -1458,14 +1486,6 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                     if (warp_idx_in_wg == 0 and lane_idx == 0)
                         tl::emit<kEnableTimeline>(
                             timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kMathMmaEnd, sm_idx, warp_idx, tl::kRoleMath,
-                            block_phase, local_expert_idx, pool_block_idx,
-                            m_block_idx, n_block_idx, k_block_idx,
-                            (epilogue_wg_idx << 16) | stage_idx);
-
-                    if (warp_idx_in_wg == 0 and lane_idx == 0)
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
                             tl::kMathPostMmaBegin, sm_idx, warp_idx, tl::kRoleMath,
                             block_phase, local_expert_idx, pool_block_idx,
                             m_block_idx, n_block_idx, k_block_idx,
@@ -1530,7 +1550,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                     if (warp_idx_in_wg == 0 and lane_idx == 0)
                         tl::emit<kEnableTimeline>(
                             timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kMathAccumEnd, sm_idx, warp_idx, tl::kRoleMath,
+                            tl::kMathMmaEnd, sm_idx, warp_idx, tl::kRoleMath,
                             block_phase, local_expert_idx, pool_block_idx,
                             m_block_idx, n_block_idx, k_block_idx,
                             (epilogue_wg_idx << 16) | stage_idx);
@@ -1605,14 +1625,6 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                     if (warp_idx_in_wg == 0 and lane_idx == 0)
                         tl::emit<kEnableTimeline>(
                             timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kMathMmaEnd, sm_idx, warp_idx, tl::kRoleMath,
-                            block_phase, local_expert_idx, pool_block_idx,
-                            m_block_idx, n_block_idx, k_block_idx,
-                            (epilogue_wg_idx << 16) | stage_idx);
-
-                    if (warp_idx_in_wg == 0 and lane_idx == 0)
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
                             tl::kMathPostMmaBegin, sm_idx, warp_idx, tl::kRoleMath,
                             block_phase, local_expert_idx, pool_block_idx,
                             m_block_idx, n_block_idx, k_block_idx,
@@ -1656,7 +1668,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                     if (warp_idx_in_wg == 0 and lane_idx == 0)
                         tl::emit<kEnableTimeline>(
                             timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kMathAccumEnd, sm_idx, warp_idx, tl::kRoleMath,
+                            tl::kMathMmaEnd, sm_idx, warp_idx, tl::kRoleMath,
                             block_phase, local_expert_idx, pool_block_idx,
                             m_block_idx, n_block_idx, k_block_idx,
                             (epilogue_wg_idx << 16) | stage_idx);
