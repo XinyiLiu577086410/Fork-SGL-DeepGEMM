@@ -25,281 +25,6 @@
 
 namespace deep_gemm {
 
-namespace sm90_megamoe_timeline {
-
-constexpr uint32_t kRecordWords = 12;
-constexpr uint32_t kHeaderCounterWord = 0;
-constexpr uint32_t kHeaderSampleStrideWord = 1;
-constexpr uint32_t kSmemRingMaxWarps = 16;
-constexpr uint32_t kSmemRingEventsPerWarp = 8;
-constexpr uint32_t kSmemRingHeaderWords = kSmemRingMaxWarps;
-constexpr uint32_t kSmemRingWords = kSmemRingHeaderWords + kSmemRingMaxWarps * kSmemRingEventsPerWarp * kRecordWords;
-constexpr uint32_t kSmemRingBytes = kSmemRingWords * sizeof(uint64_t);
-
-enum Event : uint32_t {
-    kL1ReadyWaitBegin       = 1,
-    kL1ReadyWaitEnd         = 2,
-    kL2MaskWaitBegin        = 3,
-    kL2MaskWaitEnd          = 4,
-    kALoadTMAIssue          = 5,
-    kFullBarrierWaitBegin   = 6,
-    kFullBarrierWaitEnd     = 7,
-    kL1StoreIssue           = 8,
-    kL1StorePrevWaitBegin   = 9,
-    kL1StorePrevWaitEnd     = 10,
-    kL1StoreFinalWaitBegin  = 11,
-    kL1StoreFinalWaitEnd    = 12,
-    kL2MaskPublish          = 13,
-    kBLoadTMAIssue          = 14,
-    kDispatchSetupBegin     = 15,
-    kDispatchSetupEnd       = 16,
-    kDispatchPullBegin      = 17,
-    kDispatchPullEnd        = 18,
-    kDispatchCleanupBegin   = 19,
-    kDispatchCleanupEnd     = 20,
-    kALoaderBlockBegin      = 21,
-    kALoaderBlockEnd        = 22,
-    kALoaderEmptyWaitBegin  = 23,
-    kALoaderEmptyWaitEnd    = 24,
-    kBLoaderBlockBegin      = 25,
-    kBLoaderBlockEnd        = 26,
-    kBLoaderEmptyWaitBegin  = 27,
-    kBLoaderEmptyWaitEnd    = 28,
-    kMathBlockBegin         = 29,
-    kMathBlockEnd           = 30,
-    kMathMmaBegin           = 31,
-    kMathMmaEnd             = 32,
-    kMathAccumBegin         = 33,
-    kMathAccumEnd           = 34,
-    kL1EpilogueBegin        = 35,
-    kL1EpilogueEnd          = 36,
-    kL2EpilogueBegin        = 37,
-    kL2EpilogueEnd          = 38,
-    kCombineBegin           = 39,
-    kCombineEnd             = 40,
-    kMathSetupBegin         = 41,
-    kMathSetupEnd           = 42,
-    kMathKIterBegin         = 43,
-    kMathKIterEnd           = 44,
-    kMathPreMmaBegin        = 45,
-    kMathPreMmaEnd          = 46,
-    kMathMmaIssueBegin      = 47,
-    kMathMmaIssueEnd        = 48,
-    kMathSfaLoadBegin       = 49,
-    kMathSfaLoadEnd         = 50,
-    kMathMmaWaitBegin       = 51,
-    kMathMmaWaitEnd         = 52,
-    kMathPostMmaBegin       = 53,
-    kMathPostMmaEnd         = 54,
-    kMathLoopAdvanceBegin   = 55,
-    kMathLoopAdvanceEnd     = 56,
-};
-
-enum Role : uint32_t {
-    kRoleALoader  = 1,
-    kRoleBLoader  = 2,
-    kRoleMath     = 3,
-    kRoleEpilogue = 4,
-    kRoleDispatch = 5,
-    kRoleCombine  = 6,
-};
-
-__device__ __forceinline__ bool is_k_tile_scope(const Event event) {
-    switch (event) {
-        case kL2MaskWaitBegin:
-        case kL2MaskWaitEnd:
-        case kALoadTMAIssue:
-        case kFullBarrierWaitBegin:
-        case kFullBarrierWaitEnd:
-        case kBLoadTMAIssue:
-        case kALoaderEmptyWaitBegin:
-        case kALoaderEmptyWaitEnd:
-        case kBLoaderEmptyWaitBegin:
-        case kBLoaderEmptyWaitEnd:
-        case kMathMmaBegin:
-        case kMathMmaEnd:
-        case kMathAccumBegin:
-        case kMathAccumEnd:
-        case kMathKIterBegin:
-        case kMathKIterEnd:
-        case kMathPreMmaBegin:
-        case kMathPreMmaEnd:
-        case kMathMmaIssueBegin:
-        case kMathMmaIssueEnd:
-        case kMathSfaLoadBegin:
-        case kMathSfaLoadEnd:
-        case kMathMmaWaitBegin:
-        case kMathMmaWaitEnd:
-        case kMathPostMmaBegin:
-        case kMathPostMmaEnd:
-        case kMathLoopAdvanceBegin:
-        case kMathLoopAdvanceEnd:
-            return true;
-        default:
-            return false;
-    }
-}
-
-__device__ __forceinline__ bool is_suppressed_timeline_event(const Event event) {
-    switch (event) {
-        case kMathBlockBegin:
-        case kMathBlockEnd:
-        case kMathAccumBegin:
-        case kMathAccumEnd:
-        case kMathSetupBegin:
-        case kMathSetupEnd:
-        case kMathPreMmaBegin:
-        case kMathPreMmaEnd:
-        case kMathMmaIssueBegin:
-        case kMathMmaIssueEnd:
-        case kMathSfaLoadBegin:
-        case kMathSfaLoadEnd:
-        case kMathMmaWaitBegin:
-        case kMathMmaWaitEnd:
-        case kMathPostMmaBegin:
-        case kMathPostMmaEnd:
-        case kMathLoopAdvanceBegin:
-        case kMathLoopAdvanceEnd:
-            return true;
-        default:
-            return false;
-    }
-}
-
-__device__ __forceinline__ uint64_t* get_smem_ring_record_ptr(uint64_t* smem_timeline_buffer,
-                                                              const uint32_t warp_idx,
-                                                              const uint32_t slot) {
-    return smem_timeline_buffer + kSmemRingHeaderWords +
-           (warp_idx * kSmemRingEventsPerWarp + slot) * kRecordWords;
-}
-
-__device__ __forceinline__ void write_record(uint64_t* record,
-                                             const uint64_t timestamp,
-                                             const Event event,
-                                             const uint32_t sm_idx,
-                                             const uint32_t warp_idx,
-                                             const uint32_t role,
-                                             const sched::BlockPhase block_phase,
-                                             const uint32_t local_expert_idx,
-                                             const uint32_t pool_block_idx,
-                                             const uint32_t m_block_idx,
-                                             const uint32_t n_block_idx,
-                                             const uint32_t k_block_idx,
-                                             const uint32_t payload) {
-    record[0]  = timestamp;
-    record[1]  = static_cast<uint32_t>(event);
-    record[2]  = sm_idx;
-    record[3]  = warp_idx;
-    record[4]  = role;
-    record[5]  = static_cast<uint32_t>(block_phase);
-    record[6]  = local_expert_idx;
-    record[7]  = pool_block_idx;
-    record[8]  = m_block_idx;
-    record[9]  = n_block_idx;
-    record[10] = k_block_idx;
-    record[11] = payload;
-}
-
-template <bool kEnableTimeline>
-__device__ __forceinline__ void flush_warp(uint64_t* timeline_buffer,
-                                           const uint32_t timeline_capacity,
-                                           uint64_t* smem_timeline_buffer,
-                                           const uint32_t warp_idx) {
-    if constexpr (kEnableTimeline) {
-        if (timeline_buffer == nullptr or timeline_capacity == 0 or smem_timeline_buffer == nullptr)
-            return;
-        if (warp_idx >= kSmemRingMaxWarps)
-            return;
-
-        const auto raw_count = smem_timeline_buffer[warp_idx];
-        const auto count = static_cast<uint32_t>(
-            raw_count < kSmemRingEventsPerWarp ? raw_count : kSmemRingEventsPerWarp);
-        if (count == 0)
-            return;
-
-        auto* counter = reinterpret_cast<unsigned long long*>(
-            timeline_buffer + kHeaderCounterWord);
-        const auto base_slot = atomicAdd(counter, static_cast<unsigned long long>(count));
-
-        #pragma unroll
-        for (uint32_t i = 0; i < kSmemRingEventsPerWarp; ++i) {
-            if (i < count and base_slot + i < timeline_capacity) {
-                const uint64_t* src = get_smem_ring_record_ptr(smem_timeline_buffer, warp_idx, i);
-                uint64_t* dst = timeline_buffer + (base_slot + i + 1) * kRecordWords;
-                #pragma unroll
-                for (uint32_t j = 0; j < kRecordWords; ++j)
-                    dst[j] = src[j];
-            }
-        }
-        smem_timeline_buffer[warp_idx] = 0;
-    }
-}
-
-template <bool kEnableTimeline>
-__device__ __forceinline__ void emit(uint64_t* timeline_buffer,
-                                     const uint32_t timeline_capacity,
-                                     uint64_t* smem_timeline_buffer,
-                                     const int32_t timeline_filter_sm,
-                                     const Event event,
-                                     const uint32_t sm_idx,
-                                     const uint32_t warp_idx,
-                                     const uint32_t role,
-                                     const sched::BlockPhase block_phase,
-                                     const uint32_t local_expert_idx,
-                                     const uint32_t pool_block_idx,
-                                     const uint32_t m_block_idx,
-                                     const uint32_t n_block_idx,
-                                     const uint32_t k_block_idx,
-                                     const uint32_t payload = 0) {
-    if constexpr (kEnableTimeline) {
-        if (timeline_buffer == nullptr or timeline_capacity == 0)
-            return;
-        if (is_suppressed_timeline_event(event))
-            return;
-        if (timeline_filter_sm >= 0 and sm_idx != static_cast<uint32_t>(timeline_filter_sm))
-            return;
-
-        const uint32_t sample_stride = static_cast<uint32_t>(
-            timeline_buffer[kHeaderSampleStrideWord]);
-        if (sample_stride > 1 and is_k_tile_scope(event) and
-            k_block_idx % sample_stride != 0) {
-            return;
-        }
-
-        uint64_t timestamp = 0;
-        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(timestamp));
-
-        if (smem_timeline_buffer != nullptr and warp_idx < kSmemRingMaxWarps) {
-            auto count = static_cast<uint32_t>(smem_timeline_buffer[warp_idx]);
-            if (count >= kSmemRingEventsPerWarp) {
-                flush_warp<kEnableTimeline>(
-                    timeline_buffer, timeline_capacity, smem_timeline_buffer, warp_idx);
-                count = 0;
-            }
-
-            uint64_t* record = get_smem_ring_record_ptr(smem_timeline_buffer, warp_idx, count);
-            write_record(record, timestamp, event, sm_idx, warp_idx, role, block_phase,
-                         local_expert_idx, pool_block_idx, m_block_idx, n_block_idx,
-                         k_block_idx, payload);
-            smem_timeline_buffer[warp_idx] = count + 1;
-            return;
-        }
-
-        auto* counter = reinterpret_cast<unsigned long long*>(
-            timeline_buffer + kHeaderCounterWord);
-        const auto slot = atomicAdd(counter, 1ull);
-        if (slot >= timeline_capacity)
-            return;
-
-        uint64_t* record = timeline_buffer + (slot + 1) * kRecordWords;
-        write_record(record, timestamp, event, sm_idx, warp_idx, role, block_phase,
-                     local_expert_idx, pool_block_idx, m_block_idx, n_block_idx,
-                     k_block_idx, payload);
-    }
-}
-
-} // namespace sm90_megamoe_timeline
-
 // ============================================================================
 // SM90 (Hopper) FP8 MegaMoE — N-split cooperative kernel
 // ----------------------------------------------------------------------------
@@ -345,7 +70,6 @@ template <
     float kActivationClamp,
     bool kFastMath,
     bool kL2NMajorSchedule,
-    bool kEnableTimeline,
     uint32_t L1_SHAPE_N              = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K              = kHidden,
     uint32_t L2_SHAPE_N              = kHidden,
@@ -370,10 +94,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                                    const __grid_constant__ cute::TmaDescriptor tensor_map_l2_acts,
                                    const __grid_constant__ cute::TmaDescriptor tensor_map_l2_acts_sf,
                                    const __grid_constant__ cute::TmaDescriptor tensor_map_l2_weights,
-                                   const float* __restrict__ l2_weights_sf,
-                                   uint64_t* timeline_buffer,
-                                   const uint32_t timeline_capacity,
-                                   const int32_t timeline_filter_sm) {
+                                   const float* __restrict__ l2_weights_sf) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 900) and (__CUDA_ARCH__ < 1000))
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
 
@@ -397,7 +118,6 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
     const uint32_t thread_idx = threadIdx.x;
     const uint32_t warp_idx   = cutlass::canonical_warp_idx_sync();
     const uint32_t lane_idx   = ptx::get_lane_idx();
-    namespace tl = sm90_megamoe_timeline;
 
     // Prefetch all TMA descriptors at the very beginning
     if (warp_idx == 0 and cute::elect_one_sync()) {
@@ -588,10 +308,6 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
     auto order_barriers    = utils::PatternVisitor([=](const uint32_t& i) {
         return barrier_start_ptr + kNumDispatchWarps + kNumStages * 2 + kNumEpilogueWarps * 2 + i;
     });
-    constexpr uint32_t SMEM_BARRIER_SIZE =
-        (kNumDispatchWarps + kNumStages * 2 + kNumEpilogueWarps * 2 + 4) * sizeof(Barrier);
-    auto timeline_smem_buffer = reinterpret_cast<uint64_t*>(
-        reinterpret_cast<uint8_t*>(barrier_start_ptr) + SMEM_BARRIER_SIZE);
 
     // =====================================================================
     // Initialization
@@ -636,10 +352,6 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                 order_barriers[i]->init(128);
         }
         cutlass::arch::fence_barrier_init();
-    }
-    if constexpr (kEnableTimeline) {
-        if (thread_idx < tl::kSmemRingMaxWarps)
-            timeline_smem_buffer[thread_idx] = 0;
     }
     __syncthreads();
 
@@ -710,11 +422,6 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
 
         DG_STATIC_ASSERT(kNumTopk <= 32, "Invalid number of topk");
         constexpr uint32_t kNumActivateLanes = kNumTokensPerWarp * kNumTopk;
-        if (lane_idx == 0)
-            tl::emit<kEnableTimeline>(
-                timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                tl::kDispatchSetupBegin, sm_idx, warp_idx, tl::kRoleDispatch,
-                sched::BlockPhase::None, 0, 0, 0, 0, 0, 0);
         const auto read_topk_idx             = [&](const auto& process) {
             #pragma unroll
             for (uint32_t i = (sm_idx * kNumDispatchWarps + warp_idx) * kNumTokensPerWarp;
@@ -776,17 +483,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
             }
         }
         ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
-        if (lane_idx == 0)
-            tl::emit<kEnableTimeline>(
-                timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                tl::kDispatchSetupEnd, sm_idx, warp_idx, tl::kRoleDispatch,
-                sched::BlockPhase::None, 0, 0, 0, 0, 0, 0);
 
-        if (lane_idx == 0)
-            tl::emit<kEnableTimeline>(
-                timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                tl::kDispatchPullBegin, sm_idx, warp_idx, tl::kRoleDispatch,
-                sched::BlockPhase::None, 0, 0, 0, 0, 0, 0);
         comm::nvlink_barrier<kNumRanks, kNumSMs, kNumDispatchThreads,
                              kDispatchGridSyncIndex, kBeforeDispatchPullBarrierTag>(
             workspace, sym_buffer, sm_idx, thread_idx,
@@ -933,18 +630,8 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
             }
             __syncwarp();
         }
-        if (lane_idx == 0)
-            tl::emit<kEnableTimeline>(
-                timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                tl::kDispatchPullEnd, sm_idx, warp_idx, tl::kRoleDispatch,
-                sched::BlockPhase::None, 0, 0, 0, 0, 0, 0);
 
         // Cleanup workspace, overlapping with combine
-        if (lane_idx == 0)
-            tl::emit<kEnableTimeline>(
-                timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                tl::kDispatchCleanupBegin, sm_idx, warp_idx, tl::kRoleDispatch,
-                sched::BlockPhase::None, 0, 0, 0, 0, 0, 0);
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
         DG_STATIC_ASSERT(kNumSMs > 1, "Invalid SM count");
@@ -990,11 +677,6 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                 ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
             },
             true, false);
-        if (lane_idx == 0)
-            tl::emit<kEnableTimeline>(
-                timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                tl::kDispatchCleanupEnd, sm_idx, warp_idx, tl::kRoleDispatch,
-                sched::BlockPhase::None, 0, 0, 0, 0, 0, 0);
 
         // =====================================================================
         // ROLE 2: GEMM TMA LOAD warps (load A+SFA, B+SFB)
@@ -1023,12 +705,6 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                                                 : &tensor_map_l1_acts_sf;
 
             const uint32_t pool_block_idx = scheduler.get_current_pool_block_offset() + m_block_idx;
-            if (lane_idx == 0)
-                tl::emit<kEnableTimeline>(
-                    timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                    tl::kALoaderBlockBegin, sm_idx, warp_idx, tl::kRoleALoader,
-                    block_phase, local_expert_idx, pool_block_idx,
-                    m_block_idx, n_block_idx, 0, 0);
 
             // Wait for the L1 input pool to be ready. L2 readiness is finer:
             // every L1 N block emits one 128-wide post-SwiGLU slice, exactly
@@ -1037,20 +713,8 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
             if (block_phase == sched::BlockPhase::Linear1) {
                 const auto ptr      = workspace.get_l1_arrival_count_ptr(pool_block_idx);
                 const auto expected = scheduler.template get_valid_m<false>();
-                if (cute::elect_one_sync())
-                    tl::emit<kEnableTimeline>(
-                        timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kL1ReadyWaitBegin, sm_idx, warp_idx, tl::kRoleALoader,
-                        block_phase, local_expert_idx, pool_block_idx,
-                        m_block_idx, n_block_idx, 0, expected);
                 while (ptx::ld_acq(ptr) != expected)
                     ;
-                if (cute::elect_one_sync())
-                    tl::emit<kEnableTimeline>(
-                        timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kL1ReadyWaitEnd, sm_idx, warp_idx, tl::kRoleALoader,
-                        block_phase, local_expert_idx, pool_block_idx,
-                        m_block_idx, n_block_idx, 0, expected);
             } else {
                 l2_arrival_mask_ptr = workspace.get_l2_arrival_mask_ptr(pool_block_idx);
             }
@@ -1058,46 +722,17 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
             for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
                 if (block_phase == sched::BlockPhase::Linear2) {
                     const uint64_t expected_bit = 1ull << k_block_idx;
-                    if (cute::elect_one_sync())
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kL2MaskWaitBegin, sm_idx, warp_idx, tl::kRoleALoader,
-                            block_phase, local_expert_idx, pool_block_idx,
-                            m_block_idx, n_block_idx, k_block_idx, stage_idx);
                     while ((ptx::ld_acq_gpu(l2_arrival_mask_ptr) & expected_bit) == 0)
                         ;
-                    if (cute::elect_one_sync())
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kL2MaskWaitEnd, sm_idx, warp_idx, tl::kRoleALoader,
-                            block_phase, local_expert_idx, pool_block_idx,
-                            m_block_idx, n_block_idx, k_block_idx, stage_idx);
                 }
 
-                if (lane_idx == 0)
-                    tl::emit<kEnableTimeline>(
-                        timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kALoaderEmptyWaitBegin, sm_idx, warp_idx, tl::kRoleALoader,
-                        block_phase, local_expert_idx, pool_block_idx,
-                        m_block_idx, n_block_idx, k_block_idx, stage_idx);
                 empty_barriers[stage_idx]->wait(phase ^ 1);
-                if (lane_idx == 0)
-                    tl::emit<kEnableTimeline>(
-                        timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kALoaderEmptyWaitEnd, sm_idx, warp_idx, tl::kRoleALoader,
-                        block_phase, local_expert_idx, pool_block_idx,
-                        m_block_idx, n_block_idx, k_block_idx, stage_idx);
 
                 if (cute::elect_one_sync()) {
                     const uint32_t m_idx = pool_block_idx * BLOCK_M;
                     const uint32_t k_idx = k_block_idx * BLOCK_K;
 
                     // TMA load A
-                    tl::emit<kEnableTimeline>(
-                        timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kALoadTMAIssue, sm_idx, warp_idx, tl::kRoleALoader,
-                        block_phase, local_expert_idx, pool_block_idx,
-                        m_block_idx, n_block_idx, k_block_idx, stage_idx);
                     tma::copy<BLOCK_K, LOAD_BLOCK_M, kSwizzleAMode, a_dtype_t>(
                         tensor_map_a_ptr, full_barriers[stage_idx], smem_a[stage_idx],
                         k_idx, m_idx, 1);
@@ -1113,12 +748,6 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                 }
                 __syncwarp();
             }
-            if (lane_idx == 0)
-                tl::emit<kEnableTimeline>(
-                    timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                    tl::kALoaderBlockEnd, sm_idx, warp_idx, tl::kRoleALoader,
-                    block_phase, local_expert_idx, pool_block_idx,
-                    m_block_idx, n_block_idx, 0, 0);
         }
 
     } else if (warp_idx == kNumDispatchWarps + 1) {
@@ -1139,39 +768,15 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                 block_phase == sched::BlockPhase::Linear2 ? &tensor_map_l2_weights : &tensor_map_l1_weights;
 
             const uint32_t shape_n = block_phase == sched::BlockPhase::Linear2 ? L2_SHAPE_N : L1_SHAPE_N;
-            const uint32_t pool_block_idx = scheduler.get_current_pool_block_offset() + m_block_idx;
-            if (lane_idx == 0)
-                tl::emit<kEnableTimeline>(
-                    timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                    tl::kBLoaderBlockBegin, sm_idx, warp_idx, tl::kRoleBLoader,
-                    block_phase, local_expert_idx, pool_block_idx,
-                    m_block_idx, n_block_idx, 0, 0);
 
             for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
-                if (lane_idx == 0)
-                    tl::emit<kEnableTimeline>(
-                        timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kBLoaderEmptyWaitBegin, sm_idx, warp_idx, tl::kRoleBLoader,
-                        block_phase, local_expert_idx, pool_block_idx,
-                        m_block_idx, n_block_idx, k_block_idx, stage_idx);
                 empty_barriers[stage_idx]->wait(phase ^ 1);
-                if (lane_idx == 0)
-                    tl::emit<kEnableTimeline>(
-                        timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kBLoaderEmptyWaitEnd, sm_idx, warp_idx, tl::kRoleBLoader,
-                        block_phase, local_expert_idx, pool_block_idx,
-                        m_block_idx, n_block_idx, k_block_idx, stage_idx);
 
                 if (cute::elect_one_sync()) {
                     const uint32_t n_idx = local_expert_idx * shape_n + n_block_idx * BLOCK_N;
                     const uint32_t k_idx = k_block_idx * BLOCK_K;
 
                     // TMA load B (weight SF is now loaded directly by math warps from global)
-                    tl::emit<kEnableTimeline>(
-                        timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kBLoadTMAIssue, sm_idx, warp_idx, tl::kRoleBLoader,
-                        block_phase, local_expert_idx, pool_block_idx,
-                        m_block_idx, n_block_idx, k_block_idx, stage_idx);
                     tma::copy<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t>(
                         tensor_map_b_ptr, full_barriers[stage_idx], smem_b[stage_idx],
                         k_idx, n_idx, 1);
@@ -1180,12 +785,6 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                 }
                 __syncwarp();
             }
-            if (lane_idx == 0)
-                tl::emit<kEnableTimeline>(
-                    timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                    tl::kBLoaderBlockEnd, sm_idx, warp_idx, tl::kRoleBLoader,
-                    block_phase, local_expert_idx, pool_block_idx,
-                    m_block_idx, n_block_idx, 0, 0);
         }
 
     } else if (warp_idx < kNumDispatchWarps + kNumMMANonEpilogueWarps) {
@@ -1241,11 +840,9 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
         // The arrival-mask bit (which tells L2 the L1 output is in HBM) is set only
         // AFTER the store completes, so we defer it by one L1 tile and flush the
         // last pending one when L1 finishes (before any L2 reads it).
-        bool l1_store_pending                = false;
-        uint32_t l1_pending_local_expert_idx = 0;
-        uint32_t l1_pending_pool_block_idx   = 0;
-        uint32_t l1_pending_m_block_idx      = 0;
-        uint32_t l1_pending_n_block_idx      = 0;
+        bool l1_store_pending              = false;
+        uint32_t l1_pending_pool_block_idx = 0;
+        uint32_t l1_pending_n_block_idx    = 0;
         while (true) {
             CUTE_TIE_DECL(scheduler.get_next_block(), block_phase, local_expert_idx, m_block_idx, n_block_idx);
             if (block_phase == sched::BlockPhase::None)
@@ -1264,13 +861,6 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
             // MMA + epilogue fills the other buffer.
             const uint32_t cd_buf = pos % kNumCDStages;
             const uint32_t n_idx  = n_block_idx * BLOCK_N;
-            if (warp_idx_in_wg == 0 and lane_idx == 0)
-                tl::emit<kEnableTimeline>(
-                    timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                    tl::kMathBlockBegin, sm_idx, warp_idx, tl::kRoleMath,
-                    block_phase, local_expert_idx, pool_block_idx,
-                    m_block_idx, n_block_idx, 0,
-                    (epilogue_wg_idx << 16) | cd_buf);
 
             // Flush any deferred L1 store BEFORE starting an L2 tile: the last
             // L1 output slice in the wave still has a pending TMA store, and L2
@@ -1278,41 +868,17 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
             // Scheduler emits all L1 blocks of a wave, then all L2 blocks, so this
             // fires at the transition.
             if (block_phase == sched::BlockPhase::Linear2 and l1_store_pending) {
-                if (epilogue_warp_idx == 0 and lane_idx == 0)
-                    tl::emit<kEnableTimeline>(
-                        timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kL1StoreFinalWaitBegin, sm_idx, warp_idx, tl::kRoleEpilogue,
-                        sched::BlockPhase::Linear1, l1_pending_local_expert_idx, l1_pending_pool_block_idx,
-                        l1_pending_m_block_idx, l1_pending_n_block_idx, 0, 0);
                 ptx::tma_store_wait<0>();
-                if (epilogue_warp_idx == 0 and lane_idx == 0)
-                    tl::emit<kEnableTimeline>(
-                        timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kL1StoreFinalWaitEnd, sm_idx, warp_idx, tl::kRoleEpilogue,
-                        sched::BlockPhase::Linear1, l1_pending_local_expert_idx, l1_pending_pool_block_idx,
-                        l1_pending_m_block_idx, l1_pending_n_block_idx, 0, 0);
                 ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
                 if (epilogue_warp_idx == 0 and cute::elect_one_sync()) {
                     ptx::red_or_rel_gpu(
                         workspace.get_l2_arrival_mask_ptr(l1_pending_pool_block_idx),
                         1ull << l1_pending_n_block_idx);
-                    tl::emit<kEnableTimeline>(
-                        timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kL2MaskPublish, sm_idx, warp_idx, tl::kRoleEpilogue,
-                        sched::BlockPhase::Linear1, l1_pending_local_expert_idx, l1_pending_pool_block_idx,
-                        l1_pending_m_block_idx, l1_pending_n_block_idx, 0, 0);
                 }
                 l1_store_pending = false;
             }
 
             // ---------------- GEMM (MMA region; 2 WGs cooperate on this tile) ----------------
-            if (warp_idx_in_wg == 0 and lane_idx == 0)
-                tl::emit<kEnableTimeline>(
-                    timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                    tl::kMathSetupBegin, sm_idx, warp_idx, tl::kRoleMath,
-                    block_phase, local_expert_idx, pool_block_idx,
-                    m_block_idx, n_block_idx, 0,
-                    (epilogue_wg_idx << 16) | cd_buf);
             using WGMMA                        = L1WGMMA;
             constexpr uint32_t kAccumPerThread = WGMMA::kNumAccum; // 64 for M=64,N=128
             float final_accum[kAccumPerThread] = {};
@@ -1355,45 +921,10 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
             } else {
                 l2_sf = __ldg(l2_sf_base + 0);
             }
-            if (warp_idx_in_wg == 0 and lane_idx == 0)
-                tl::emit<kEnableTimeline>(
-                    timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                    tl::kMathSetupEnd, sm_idx, warp_idx, tl::kRoleMath,
-                    block_phase, local_expert_idx, pool_block_idx,
-                    m_block_idx, n_block_idx, 0,
-                    (epilogue_wg_idx << 16) | cd_buf);
 
-            for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks;) {
-                if (warp_idx_in_wg == 0 and lane_idx == 0)
-                    tl::emit<kEnableTimeline>(
-                        timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kMathKIterBegin, sm_idx, warp_idx, tl::kRoleMath,
-                        block_phase, local_expert_idx, pool_block_idx,
-                        m_block_idx, n_block_idx, k_block_idx,
-                        (epilogue_wg_idx << 16) | stage_idx);
-                if (warp_idx_in_wg == 0 and lane_idx == 0)
-                    tl::emit<kEnableTimeline>(
-                        timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kFullBarrierWaitBegin, sm_idx, warp_idx, tl::kRoleMath,
-                        block_phase, local_expert_idx, pool_block_idx,
-                        m_block_idx, n_block_idx, k_block_idx,
-                        (epilogue_wg_idx << 16) | stage_idx);
+            for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
                 full_barriers[stage_idx]->wait(phase);
-                if (warp_idx_in_wg == 0 and lane_idx == 0)
-                    tl::emit<kEnableTimeline>(
-                        timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kFullBarrierWaitEnd, sm_idx, warp_idx, tl::kRoleMath,
-                        block_phase, local_expert_idx, pool_block_idx,
-                        m_block_idx, n_block_idx, k_block_idx,
-                        (epilogue_wg_idx << 16) | stage_idx);
 
-                if (warp_idx_in_wg == 0 and lane_idx == 0)
-                    tl::emit<kEnableTimeline>(
-                        timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kMathPreMmaBegin, sm_idx, warp_idx, tl::kRoleMath,
-                        block_phase, local_expert_idx, pool_block_idx,
-                        m_block_idx, n_block_idx, k_block_idx,
-                        (epilogue_wg_idx << 16) | stage_idx);
                 // ---- Activation SF: read from SMEM DURING async WGMMA execution ----
                 // The SFA lives in a separate SMEM region from A/B tiles, so ld_shared
                 // for SFA can execute concurrently with wgmma.mma_async reading A/B.
@@ -1401,29 +932,8 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                 // we overlap the ld_shared latency (~20-30 cycles) with WGMMA compute.
                 float scale_a_0_lo, scale_a_1_lo;
 
-                if (warp_idx_in_wg == 0 and lane_idx == 0)
-                    tl::emit<kEnableTimeline>(
-                        timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kMathPreMmaEnd, sm_idx, warp_idx, tl::kRoleMath,
-                        block_phase, local_expert_idx, pool_block_idx,
-                        m_block_idx, n_block_idx, k_block_idx,
-                        (epilogue_wg_idx << 16) | stage_idx);
-                if (warp_idx_in_wg == 0 and lane_idx == 0)
-                    tl::emit<kEnableTimeline>(
-                        timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kMathMmaBegin, sm_idx, warp_idx, tl::kRoleMath,
-                        block_phase, local_expert_idx, pool_block_idx,
-                        m_block_idx, n_block_idx, k_block_idx,
-                        (epilogue_wg_idx << 16) | stage_idx);
                 if (block_phase == sched::BlockPhase::Linear1) {
                     // Single per-128 K-block WGMMA group
-                    if (warp_idx_in_wg == 0 and lane_idx == 0)
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kMathMmaIssueBegin, sm_idx, warp_idx, tl::kRoleMath,
-                            block_phase, local_expert_idx, pool_block_idx,
-                            m_block_idx, n_block_idx, k_block_idx,
-                            (epilogue_wg_idx << 16) | stage_idx);
                     #pragma unroll
                     for (uint32_t i = 0; i < kAccumPerThread; ++i)
                         ptx::warpgroup_fence_operand(accum[i]);
@@ -1439,74 +949,19 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                         WGMMA::wgmma(desc_a, desc_b, accum, k);
                     }
                     ptx::warpgroup_commit_batch();
-                    if (warp_idx_in_wg == 0 and lane_idx == 0)
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kMathMmaIssueEnd, sm_idx, warp_idx, tl::kRoleMath,
-                            block_phase, local_expert_idx, pool_block_idx,
-                            m_block_idx, n_block_idx, k_block_idx,
-                            (epilogue_wg_idx << 16) | stage_idx);
 
                     // Read act SF while WGMMA is executing (overlapped with async MMA)
-                    if (warp_idx_in_wg == 0 and lane_idx == 0)
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kMathSfaLoadBegin, sm_idx, warp_idx, tl::kRoleMath,
-                            block_phase, local_expert_idx, pool_block_idx,
-                            m_block_idx, n_block_idx, k_block_idx,
-                            (epilogue_wg_idx << 16) | stage_idx);
                     scale_a_0_lo = ptx::ld_shared(smem_sfa[stage_idx] + sfa_row_off + r_0);
                     scale_a_1_lo = ptx::ld_shared(smem_sfa[stage_idx] + sfa_row_off + r_1);
-                    if (warp_idx_in_wg == 0 and lane_idx == 0)
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kMathSfaLoadEnd, sm_idx, warp_idx, tl::kRoleMath,
-                            block_phase, local_expert_idx, pool_block_idx,
-                            m_block_idx, n_block_idx, k_block_idx,
-                            (epilogue_wg_idx << 16) | stage_idx);
 
-                    if (warp_idx_in_wg == 0 and lane_idx == 0)
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kMathMmaWaitBegin, sm_idx, warp_idx, tl::kRoleMath,
-                            block_phase, local_expert_idx, pool_block_idx,
-                            m_block_idx, n_block_idx, k_block_idx,
-                            (epilogue_wg_idx << 16) | stage_idx);
                     #pragma unroll
                     for (uint32_t i = 0; i < kAccumPerThread; ++i)
                         ptx::warpgroup_fence_operand(accum[i]);
                     ptx::warpgroup_wait<0>();
-                    if (warp_idx_in_wg == 0 and lane_idx == 0)
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kMathMmaWaitEnd, sm_idx, warp_idx, tl::kRoleMath,
-                            block_phase, local_expert_idx, pool_block_idx,
-                            m_block_idx, n_block_idx, k_block_idx,
-                            (epilogue_wg_idx << 16) | stage_idx);
-                    if (warp_idx_in_wg == 0 and lane_idx == 0)
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kMathPostMmaBegin, sm_idx, warp_idx, tl::kRoleMath,
-                            block_phase, local_expert_idx, pool_block_idx,
-                            m_block_idx, n_block_idx, k_block_idx,
-                            (epilogue_wg_idx << 16) | stage_idx);
+
                     if (lane_idx == 0)
                         empty_barriers[stage_idx]->arrive();
 
-                    if (warp_idx_in_wg == 0 and lane_idx == 0)
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kMathPostMmaEnd, sm_idx, warp_idx, tl::kRoleMath,
-                            block_phase, local_expert_idx, pool_block_idx,
-                            m_block_idx, n_block_idx, k_block_idx,
-                            (epilogue_wg_idx << 16) | stage_idx);
-                    if (warp_idx_in_wg == 0 and lane_idx == 0)
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kMathAccumBegin, sm_idx, warp_idx, tl::kRoleMath,
-                            block_phase, local_expert_idx, pool_block_idx,
-                            m_block_idx, n_block_idx, k_block_idx,
-                            (epilogue_wg_idx << 16) | stage_idx);
                     // Software-pipelined weight SF prefetch for NEXT k-block.
                     // Issued here so the ~200-cycle __ldg latency is hidden by
                     // SF-scaling below + loop overhead + next wait_full_bar.
@@ -1547,22 +1002,8 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                         final_accum[i * 4 + 2] = __fmaf_rn(s1, accum[i * 4 + 2], final_accum[i * 4 + 2]);
                         final_accum[i * 4 + 3] = __fmaf_rn(s1, accum[i * 4 + 3], final_accum[i * 4 + 3]);
                     }
-                    if (warp_idx_in_wg == 0 and lane_idx == 0)
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kMathMmaEnd, sm_idx, warp_idx, tl::kRoleMath,
-                            block_phase, local_expert_idx, pool_block_idx,
-                            m_block_idx, n_block_idx, k_block_idx,
-                            (epilogue_wg_idx << 16) | stage_idx);
                 } else {
                     // L2: per-128 K — a single BLOCK_K=128 WGMMA group with one SFA (matching L1).
-                    if (warp_idx_in_wg == 0 and lane_idx == 0)
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kMathMmaIssueBegin, sm_idx, warp_idx, tl::kRoleMath,
-                            block_phase, local_expert_idx, pool_block_idx,
-                            m_block_idx, n_block_idx, k_block_idx,
-                            (epilogue_wg_idx << 16) | stage_idx);
                     #pragma unroll
                     for (uint32_t i = 0; i < kAccumPerThread; ++i)
                         ptx::warpgroup_fence_operand(accum[i]);
@@ -1578,74 +1019,19 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                         WGMMA::wgmma(desc_a, desc_b, accum, k);
                     }
                     ptx::warpgroup_commit_batch();
-                    if (warp_idx_in_wg == 0 and lane_idx == 0)
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kMathMmaIssueEnd, sm_idx, warp_idx, tl::kRoleMath,
-                            block_phase, local_expert_idx, pool_block_idx,
-                            m_block_idx, n_block_idx, k_block_idx,
-                            (epilogue_wg_idx << 16) | stage_idx);
 
                     // Read act SF while WGMMA is executing (single per-128 group)
-                    if (warp_idx_in_wg == 0 and lane_idx == 0)
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kMathSfaLoadBegin, sm_idx, warp_idx, tl::kRoleMath,
-                            block_phase, local_expert_idx, pool_block_idx,
-                            m_block_idx, n_block_idx, k_block_idx,
-                            (epilogue_wg_idx << 16) | stage_idx);
                     scale_a_0_lo = ptx::ld_shared(smem_sfa[stage_idx] + sfa_row_off + r_0);
                     scale_a_1_lo = ptx::ld_shared(smem_sfa[stage_idx] + sfa_row_off + r_1);
-                    if (warp_idx_in_wg == 0 and lane_idx == 0)
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kMathSfaLoadEnd, sm_idx, warp_idx, tl::kRoleMath,
-                            block_phase, local_expert_idx, pool_block_idx,
-                            m_block_idx, n_block_idx, k_block_idx,
-                            (epilogue_wg_idx << 16) | stage_idx);
 
-                    if (warp_idx_in_wg == 0 and lane_idx == 0)
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kMathMmaWaitBegin, sm_idx, warp_idx, tl::kRoleMath,
-                            block_phase, local_expert_idx, pool_block_idx,
-                            m_block_idx, n_block_idx, k_block_idx,
-                            (epilogue_wg_idx << 16) | stage_idx);
                     #pragma unroll
                     for (uint32_t i = 0; i < kAccumPerThread; ++i)
                         ptx::warpgroup_fence_operand(accum[i]);
                     ptx::warpgroup_wait<0>();
-                    if (warp_idx_in_wg == 0 and lane_idx == 0)
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kMathMmaWaitEnd, sm_idx, warp_idx, tl::kRoleMath,
-                            block_phase, local_expert_idx, pool_block_idx,
-                            m_block_idx, n_block_idx, k_block_idx,
-                            (epilogue_wg_idx << 16) | stage_idx);
-                    if (warp_idx_in_wg == 0 and lane_idx == 0)
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kMathPostMmaBegin, sm_idx, warp_idx, tl::kRoleMath,
-                            block_phase, local_expert_idx, pool_block_idx,
-                            m_block_idx, n_block_idx, k_block_idx,
-                            (epilogue_wg_idx << 16) | stage_idx);
+
                     if (lane_idx == 0)
                         empty_barriers[stage_idx]->arrive();
 
-                    if (warp_idx_in_wg == 0 and lane_idx == 0)
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kMathPostMmaEnd, sm_idx, warp_idx, tl::kRoleMath,
-                            block_phase, local_expert_idx, pool_block_idx,
-                            m_block_idx, n_block_idx, k_block_idx,
-                            (epilogue_wg_idx << 16) | stage_idx);
-                    if (warp_idx_in_wg == 0 and lane_idx == 0)
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kMathAccumBegin, sm_idx, warp_idx, tl::kRoleMath,
-                            block_phase, local_expert_idx, pool_block_idx,
-                            m_block_idx, n_block_idx, k_block_idx,
-                            (epilogue_wg_idx << 16) | stage_idx);
                     // Software-pipelined weight SF prefetch for NEXT k-block.
                     const float cur_l2_sf = l2_sf;
                     if (k_block_idx + 1 < num_k_blocks) {
@@ -1665,37 +1051,6 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                         final_accum[i * 4 + 2] = __fmaf_rn(s1, accum[i * 4 + 2], final_accum[i * 4 + 2]);
                         final_accum[i * 4 + 3] = __fmaf_rn(s1, accum[i * 4 + 3], final_accum[i * 4 + 3]);
                     }
-                    if (warp_idx_in_wg == 0 and lane_idx == 0)
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kMathMmaEnd, sm_idx, warp_idx, tl::kRoleMath,
-                            block_phase, local_expert_idx, pool_block_idx,
-                            m_block_idx, n_block_idx, k_block_idx,
-                            (epilogue_wg_idx << 16) | stage_idx);
-                }
-                const uint32_t prev_k_block_idx = k_block_idx;
-                const uint32_t prev_stage_idx   = stage_idx;
-                if (warp_idx_in_wg == 0 and lane_idx == 0)
-                    tl::emit<kEnableTimeline>(
-                        timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kMathLoopAdvanceBegin, sm_idx, warp_idx, tl::kRoleMath,
-                        block_phase, local_expert_idx, pool_block_idx,
-                        m_block_idx, n_block_idx, prev_k_block_idx,
-                        (epilogue_wg_idx << 16) | prev_stage_idx);
-                advance_pipeline(k_block_idx);
-                if (warp_idx_in_wg == 0 and lane_idx == 0) {
-                    tl::emit<kEnableTimeline>(
-                        timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kMathLoopAdvanceEnd, sm_idx, warp_idx, tl::kRoleMath,
-                        block_phase, local_expert_idx, pool_block_idx,
-                        m_block_idx, n_block_idx, prev_k_block_idx,
-                        (epilogue_wg_idx << 16) | prev_stage_idx);
-                    tl::emit<kEnableTimeline>(
-                        timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kMathKIterEnd, sm_idx, warp_idx, tl::kRoleMath,
-                        block_phase, local_expert_idx, pool_block_idx,
-                        m_block_idx, n_block_idx, prev_k_block_idx,
-                        (epilogue_wg_idx << 16) | prev_stage_idx);
                 }
             }
 
@@ -1705,13 +1060,6 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
             // coordinated by the per-WG and 256-thread epilogue barriers below).
 
             if (block_phase == sched::BlockPhase::Linear1) {
-                if (warp_idx_in_wg == 0 and lane_idx == 0)
-                    tl::emit<kEnableTimeline>(
-                        timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kL1EpilogueBegin, sm_idx, warp_idx, tl::kRoleEpilogue,
-                        block_phase, local_expert_idx, pool_block_idx,
-                        m_block_idx, n_block_idx, 0,
-                        (epilogue_wg_idx << 16) | cd_buf);
                 // ---------------- L1 EPILOGUE: SwiGLU + FP8 quantize + TMA store ----------------
                 // Layout in `final_accum`:
                 //   16 chunks of 8 N-cols, each chunk = 4 floats per thread = (r0c0, r0c1, r1c0, r1c1).
@@ -1935,11 +1283,6 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                 if (epilogue_warp_idx == 0 and cute::elect_one_sync()) {
                     const uint32_t out_n_idx = n_block_idx * L1_OUT_BLOCK_N;
                     cute::tma_store_fence();
-                    tl::emit<kEnableTimeline>(
-                        timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kL1StoreIssue, sm_idx, warp_idx, tl::kRoleEpilogue,
-                        block_phase, local_expert_idx, pool_block_idx,
-                        m_block_idx, n_block_idx, 0, cd_buf);
                     cute::SM90_TMA_STORE_2D::copy(
                         &tensor_map_l1_output,
                         smem_cd_l1_buf,
@@ -1958,50 +1301,17 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                 // keeps draining in the background while the next tile's MMA runs.
                 ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
                 if (l1_store_pending) {
-                    if (epilogue_warp_idx == 0 and lane_idx == 0)
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kL1StorePrevWaitBegin, sm_idx, warp_idx, tl::kRoleEpilogue,
-                            sched::BlockPhase::Linear1, l1_pending_local_expert_idx, l1_pending_pool_block_idx,
-                            l1_pending_m_block_idx, l1_pending_n_block_idx, 0, 1);
                     ptx::tma_store_wait<1>();
-                    if (epilogue_warp_idx == 0 and lane_idx == 0)
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kL1StorePrevWaitEnd, sm_idx, warp_idx, tl::kRoleEpilogue,
-                            sched::BlockPhase::Linear1, l1_pending_local_expert_idx, l1_pending_pool_block_idx,
-                            l1_pending_m_block_idx, l1_pending_n_block_idx, 0, 1);
                     if (epilogue_warp_idx == 0 and cute::elect_one_sync()) {
                         ptx::red_or_rel_gpu(
                             workspace.get_l2_arrival_mask_ptr(l1_pending_pool_block_idx),
                             1ull << l1_pending_n_block_idx);
-                        tl::emit<kEnableTimeline>(
-                            timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                            tl::kL2MaskPublish, sm_idx, warp_idx, tl::kRoleEpilogue,
-                            sched::BlockPhase::Linear1, l1_pending_local_expert_idx, l1_pending_pool_block_idx,
-                            l1_pending_m_block_idx, l1_pending_n_block_idx, 0, 1);
                     }
                 }
-                l1_store_pending            = true;
-                l1_pending_local_expert_idx = local_expert_idx;
-                l1_pending_pool_block_idx   = pool_block_idx;
-                l1_pending_m_block_idx      = m_block_idx;
-                l1_pending_n_block_idx      = n_block_idx;
-                if (warp_idx_in_wg == 0 and lane_idx == 0)
-                    tl::emit<kEnableTimeline>(
-                        timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kL1EpilogueEnd, sm_idx, warp_idx, tl::kRoleEpilogue,
-                        block_phase, local_expert_idx, pool_block_idx,
-                        m_block_idx, n_block_idx, 0,
-                        (epilogue_wg_idx << 16) | cd_buf);
+                l1_store_pending          = true;
+                l1_pending_pool_block_idx = pool_block_idx;
+                l1_pending_n_block_idx    = n_block_idx;
             } else {
-                if (warp_idx_in_wg == 0 and lane_idx == 0)
-                    tl::emit<kEnableTimeline>(
-                        timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kL2EpilogueBegin, sm_idx, warp_idx, tl::kRoleEpilogue,
-                        block_phase, local_expert_idx, pool_block_idx,
-                        m_block_idx, n_block_idx, 0,
-                        (epilogue_wg_idx << 16) | cd_buf);
                 // ---------------- L2 EPILOGUE: BF16 cast + NVLink scatter ----------------
                 // N-split: both WGs share the BLOCK_M=64 rows; each owns its 128-col
                 // half. Each WG writes its half into the shared 256-wide smem_cd_l2
@@ -2103,60 +1413,24 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                 // each tile executes exactly one of the two, so the arrival count
                 // (kNumEpilogueThreads) is consistent and cannot deadlock.
                 ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
-                if (warp_idx_in_wg == 0 and lane_idx == 0)
-                    tl::emit<kEnableTimeline>(
-                        timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                        tl::kL2EpilogueEnd, sm_idx, warp_idx, tl::kRoleEpilogue,
-                        block_phase, local_expert_idx, pool_block_idx,
-                        m_block_idx, n_block_idx, 0,
-                        (epilogue_wg_idx << 16) | cd_buf);
             }
-            if (warp_idx_in_wg == 0 and lane_idx == 0)
-                tl::emit<kEnableTimeline>(
-                    timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                    tl::kMathBlockEnd, sm_idx, warp_idx, tl::kRoleMath,
-                    block_phase, local_expert_idx, pool_block_idx,
-                    m_block_idx, n_block_idx, 0,
-                    (epilogue_wg_idx << 16) | cd_buf);
             ++pos;
         }
 
         // Flush any still-pending L1 store (e.g. a wave that ended on L1 blocks):
         // ensure it lands in HBM and its arrival-mask bit is published.
         if (l1_store_pending) {
-            if (epilogue_warp_idx == 0 and lane_idx == 0)
-                tl::emit<kEnableTimeline>(
-                    timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                    tl::kL1StoreFinalWaitBegin, sm_idx, warp_idx, tl::kRoleEpilogue,
-                    sched::BlockPhase::Linear1, l1_pending_local_expert_idx, l1_pending_pool_block_idx,
-                    l1_pending_m_block_idx, l1_pending_n_block_idx, 0, 2);
             ptx::tma_store_wait<0>();
-            if (epilogue_warp_idx == 0 and lane_idx == 0)
-                tl::emit<kEnableTimeline>(
-                    timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                    tl::kL1StoreFinalWaitEnd, sm_idx, warp_idx, tl::kRoleEpilogue,
-                    sched::BlockPhase::Linear1, l1_pending_local_expert_idx, l1_pending_pool_block_idx,
-                    l1_pending_m_block_idx, l1_pending_n_block_idx, 0, 2);
             ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
             if (epilogue_warp_idx == 0 and cute::elect_one_sync()) {
                 ptx::red_or_rel_gpu(
                     workspace.get_l2_arrival_mask_ptr(l1_pending_pool_block_idx),
                     1ull << l1_pending_n_block_idx);
-                tl::emit<kEnableTimeline>(
-                    timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                    tl::kL2MaskPublish, sm_idx, warp_idx, tl::kRoleEpilogue,
-                    sched::BlockPhase::Linear1, l1_pending_local_expert_idx, l1_pending_pool_block_idx,
-                    l1_pending_m_block_idx, l1_pending_n_block_idx, 0, 2);
             }
             l1_store_pending = false;
         }
 
         // ---------------- COMBINE ----------------
-        if (warp_idx_in_wg == 0 and lane_idx == 0)
-            tl::emit<kEnableTimeline>(
-                timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                tl::kCombineBegin, sm_idx, warp_idx, tl::kRoleCombine,
-                sched::BlockPhase::None, 0, 0, 0, 0, 0, epilogue_wg_idx);
         // NVLink barrier first: signals remote ranks that this rank's GEMM
         // outputs (NVLink scatter targets) are fully written.
         comm::nvlink_barrier<kNumRanks, kNumSMs, kNumEpilogueThreads,
@@ -2346,15 +1620,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                 __syncwarp();
             }
         }
-        if (warp_idx_in_wg == 0 and lane_idx == 0)
-            tl::emit<kEnableTimeline>(
-                timeline_buffer, timeline_capacity, timeline_smem_buffer, timeline_filter_sm,
-                tl::kCombineEnd, sm_idx, warp_idx, tl::kRoleCombine,
-                sched::BlockPhase::None, 0, 0, 0, 0, 0, epilogue_wg_idx);
     }
-    if (lane_idx == 0)
-        tl::flush_warp<kEnableTimeline>(
-            timeline_buffer, timeline_capacity, timeline_smem_buffer, warp_idx);
 #else
     if (blockIdx.x == 0 and threadIdx.x == 0)
         DG_DEVICE_ASSERT(false and "This kernel only supports sm_90");
