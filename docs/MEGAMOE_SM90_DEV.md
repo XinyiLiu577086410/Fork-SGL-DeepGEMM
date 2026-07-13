@@ -6,7 +6,7 @@
 
 - Git commit 本身不保存“创建时所在 branch”。下表的 branch 是当前仓库可见的开发/落地分支，或该 commit 仍被包含的 PR 分支。
 - `未保留` 表示当时使用过临时插桩或临时脚本，但最终代码没有保留；只有实验记录随对应 commit 入库。
-- `待回填` 表示该文档整理提交尚未生成 commit hash；下一次索引维护提交会回填。
+- 索引维护类提交只更新本表，不再单独列为 MegaMoE 功能变更。
 
 | 变更 | Branch | Commit | 状态/说明 |
 | --- | --- | --- | --- |
@@ -19,7 +19,7 @@
 | `DeepEP`/`kernel-tracer` submodule 化和 KT include 接入 | `codex/sm90-megamoe-clean-dev` | `283a1293c8068a5cdeecff7989612e8c85a1886a` | `third-party/DeepEP`、`third-party/kernel-tracer` gitlink；build/JIT 加入 KT include path |
 | SM90 MegaMoE KT tracing 和 dispatch pull 双缓冲 | `codex/sm90-megamoe-clean-dev` | `272c94882deddf03d1dc6b75b9cae258b7279188` | KT fixed-track timeline、decode/smoke tooling、benchmark timeline flags；dispatch pull 使用双 SMEM staging |
 | GLM5.2 H200 baseline 文档和维护版 sweep runner | `codex/sm90-megamoe-clean-dev` | `05362dbffb174308182d663da46376956828372d` | 固定 GLM5.2 shape；2/4/8 卡 sweep runner；4 卡 H200 baseline 结果文档 |
-| 文档移入 `docs/`、`profile_results/` ignore、开发日志提交索引 | `codex/sm90-megamoe-clean-dev` | 待回填 | 本次文档/目录整理提交会生成 hash |
+| 文档移入 `docs/`、`profile_results/` ignore、开发日志提交索引 | `codex/sm90-megamoe-clean-dev` | `71718c67826c0993e7f86c5a7ec18de00f5a6b9b` | 文档/目录整理提交 |
 
 ### 2026-07-02：SM90 cooperative L2 A readiness 改为按 K-block 消费
 
