@@ -15,9 +15,9 @@
 | HBM timeline profiler 第一版、scope v2、GLM5.1 timeline sweep、Math WG 空白细分 | `codex/sm90-megamoe-clean-dev` | `d182521cfa6674a7725fb7ce35e793b847b42bd9` | 后续已被新的 profiler 方向替换 |
 | SMEM ring timeline buffer、timeline sampling v37 K-loop tile stride | `codex/sm90-megamoe-clean-dev` | `d684f975f9d249b52e79033992f9dd5a169b2238` | profiler 基础设施提交 |
 | 细化 SM90 MegaMoE timeline events | `codex/sm90-megamoe-clean-dev` | `2e65b948f34c1f48b8fd27918cb5aebada3c0aed` | profiler 事件整理提交 |
-| 移除 legacy SM90 MegaMoE timeline profiler | `codex/sm90-megamoe-clean-dev` | `515d3ee066dbafaea5459cbdf599a55a52f04481` | 当前 `HEAD` |
+| 移除 legacy SM90 MegaMoE timeline profiler | `codex/sm90-megamoe-clean-dev` | `515d3ee066dbafaea5459cbdf599a55a52f04481` | 移除旧版 HBM event timeline profiler |
 | `DeepEP`/`kernel-tracer` submodule 化和 KT include 接入 | `codex/sm90-megamoe-clean-dev` | `283a1293c8068a5cdeecff7989612e8c85a1886a` | `third-party/DeepEP`、`third-party/kernel-tracer` gitlink；build/JIT 加入 KT include path |
-| SM90 MegaMoE KT tracing 和 dispatch pull 双缓冲 | `codex/sm90-megamoe-clean-dev` | `272c94882deddf03d1dc6b75b9cae258b7279188` | KT fixed-track timeline、decode/smoke tooling、benchmark timeline flags；dispatch pull 使用双 SMEM staging |
+| SM90 MegaMoE KT tracing 和 dispatch pull 双缓冲 | `codex/sm90-megamoe-clean-dev` | `272c94882deddf03d1dc6b75b9cae258b7279188` | KT fixed-track timeline、decode/smoke tooling、benchmark timeline flags；dispatch pull 使用双 SMEM staging；2026-07-13 消融未确认端到端收益 |
 | GLM5.2 H200 baseline 文档和维护版 sweep runner | `codex/sm90-megamoe-clean-dev` | `05362dbffb174308182d663da46376956828372d` | 固定 GLM5.2 shape；2/4/8 卡 sweep runner；4 卡 H200 baseline 结果文档 |
 | 文档移入 `docs/`、`profile_results/` ignore、开发日志提交索引 | `codex/sm90-megamoe-clean-dev` | `71718c67826c0993e7f86c5a7ec18de00f5a6b9b` | 文档/目录整理提交 |
 
@@ -1411,3 +1411,126 @@ unique math block scopes = 200
 ```text
 profile_results/kt/sm90_megamoe_timeline/timeline_glm5_4gpu_k_tile_stride8_20260706/
 ```
+
+## 2026-07-13 dispatch pull 双 SMEM staging 消融测试
+
+目的：
+
+- 验证 `272c94882deddf03d1dc6b75b9cae258b7279188` 中的 dispatch pull 双 SMEM staging 是否带来端到端 kernel latency 收益。
+- 只比较 dispatch pull staging 这一项，避免 KT timeline、JIT cache、环境差异混入结论。
+
+测试机器：
+
+```text
+ssh root@REDACTED-H200-HOST
+GPU: 4 x NVIDIA H200
+```
+
+测试代码和结果目录：
+
+```text
+remote source root:
+  /root/deepgemm_glm52_history/src/dispatch_pull_db_ablation_20260713_173927
+
+remote result root:
+  /root/deepgemm_glm52_history/results/dispatch_pull_db_ablation_20260713_173927
+
+local result root:
+  profile_results/benchmark/dispatch_pull_db_ablation_20260713_173927/
+```
+
+两个变体：
+
+- `double_buffer`：当前 `codex/sm90-megamoe-clean-dev` 代码，dispatch pull 使用两个 SMEM staging buffer。
+- `single_buffer`：从 `double_buffer` 拷贝后只回退 dispatch pull staging 相关代码。
+
+消融 patch 检查过只影响两处：
+
+```text
+csrc/jit_kernels/heuristics/sm90_mega_moe.hpp
+  kNumDispatchPullStages: 2 -> 1
+
+deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe_cooperative.cuh
+  去掉 pending store 数组、pull_stage 轮转、延迟一拍 tma_store_wait<1>()；
+  恢复为单 pull_buffer，每次 remote token TMA load 后立即 TMA store 到 HBM，
+  然后 tma_store_wait<0>() 并发布 L1 readiness。
+```
+
+测试 shape：
+
+```text
+model: GLM5.2
+world_size = 4
+hidden = 6144
+intermediate_hidden = 2048
+experts = 256
+topk = 8
+tokens_per_rank = 64, 128, 256, 512, 1024, 2048, 4096, 8192
+num_tests = 30
+timeline_events = 0
+```
+
+运行环境：
+
+```text
+TORCH_SYMM_MEM_DISABLE_MULTICAST=1
+NVSHMEM_IBGDA_ENABLE=0
+NVSHMEM_DISABLE_IBGDA=1
+EP_DISABLE_GIN=1
+DG_SM90_MOE_KERNEL=cooperative
+```
+
+运行方式：
+
+```bash
+DG_USE_LOCAL_VERSION=0 DG_FORCE_BUILD=1 \
+  /root/.local/bin/uv pip install --python /root/deepgemm_glm52_history/.venv/bin/python \
+  -e . --no-build-isolation
+
+CUDA_VISIBLE_DEVICES=0,1,2,3 \
+DG_JIT_CACHE_DIR=<variant-specific-cache> \
+/root/.local/bin/uv run --python /root/deepgemm_glm52_history/.venv/bin/python \
+  torchrun --standalone --nproc-per-node=4 \
+  scripts/run_sm90_megamoe_glm52_sweep.py \
+  --tokens 64 128 256 512 1024 2048 4096 8192 \
+  --num-gpus 4 \
+  --num-tests 30 \
+  --activation-clamp 10.0 \
+  --fast-math 1 \
+  --output-dir <variant-result-dir>
+```
+
+每个变体重复 3 次。下表中 `delta` 按
+`(double_buffer - single_buffer) / single_buffer` 计算，正数表示双缓冲更慢。
+
+| tokens/rank | single median us | double median us | median delta | single mean us | double mean us | mean delta |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 670.1 | 678.9 | +1.31% | 670.2 | 679.0 | +1.32% |
+| 128 | 683.7 | 694.2 | +1.54% | 684.8 | 693.2 | +1.23% |
+| 256 | 688.9 | 703.0 | +2.05% | 689.9 | 702.1 | +1.76% |
+| 512 | 890.2 | 898.8 | +0.97% | 885.4 | 898.9 | +1.52% |
+| 1024 | 1440.7 | 1456.7 | +1.11% | 1439.0 | 1458.9 | +1.38% |
+| 2048 | 2321.1 | 2335.3 | +0.61% | 2327.8 | 2340.1 | +0.53% |
+| 4096 | 4065.7 | 4059.2 | -0.16% | 4063.4 | 4042.0 | -0.53% |
+| 8192 | 7433.0 | 7453.7 | +0.28% | 7440.8 | 7444.9 | +0.06% |
+
+原始三次结果：
+
+```text
+tokens  single_buffer(us)             double_buffer(us)
+64      669.4, 670.1, 671.0           677.4, 680.8, 678.9
+128     682.5, 688.3, 683.7           694.2, 696.0, 689.5
+256     688.5, 692.4, 688.9           698.4, 704.9, 703.0
+512     872.4, 890.2, 893.7           900.9, 897.0, 898.8
+1024    1432.0, 1444.4, 1440.7        1456.7, 1464.4, 1455.5
+2048    2313.7, 2348.5, 2321.1        2335.3, 2334.4, 2350.7
+4096    4047.7, 4076.9, 4065.7        4001.4, 4065.5, 4059.2
+8192    7406.1, 7433.0, 7483.4        7414.9, 7466.2, 7453.7
+```
+
+结论：
+
+- dispatch pull 双 SMEM staging 没有确认端到端性能收益。
+- 小 token 到中等 token 下，双缓冲版本稳定慢约 `+0.6% ~ +2.0%`，其中 `64/128/256/512/1024` tokens/rank 的中位数全是回退。
+- `4096` tokens/rank 下双缓冲略快，但只有 `-0.16%` median / `-0.53%` mean，量级接近测试波动；`8192` 基本持平。
+- 因此当前不能把 dispatch pull 双 SMEM staging 作为已验证性能优化。若后续保留该改动，应把理由限定为调度/trace 设计探索；若只保留确定收益的生产变更，建议将该改动拆出或回退后重新做主线 benchmark。
