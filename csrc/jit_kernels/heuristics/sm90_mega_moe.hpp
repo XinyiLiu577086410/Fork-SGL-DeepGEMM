@@ -133,8 +133,7 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe_sm90(
     // WG_BLOCK_M-row slice within a single staging tile.
     const int smem_cd_l1 = block_m * (block_n / 2);  // 1 byte/elem (FP8)
     const int smem_cd_l2 = block_m * block_n * static_cast<int>(sizeof(nv_bfloat16));
-    // `cd_stages` buffers (cooperative double-buffers CD to overlap the L1 store
-    // with the next tile's compute). Must match the kernel's
+    // `cd_stages` buffers. Must match the kernel's
     // SMEM_CD_SIZE = kNumCDStages * aligned(max(L1,L2)).
     const int smem_cd = cd_stages * align(std::max(smem_cd_l1, smem_cd_l2), kSmemAlignment);
 
@@ -177,8 +176,9 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe_sm90(
 }
 
 // SM90 mega-MoE config: the single N-split cooperative kernel (block_m=64,
-// block_n=256). CD is double-buffered (cd_stages=2) to overlap the L1 store with
-// the next tile's compute.
+// block_n=256). CD is single-buffered to free SMEM for one more A/B pipeline
+// stage; the kernel waits for any pending L1 CD store just before the next
+// epilogue overwrites the CD buffer.
 static MegaMoESM90Config get_mega_moe_cooperative_config_sm90(
     const int& num_ranks, const int& num_experts, const int& num_experts_per_rank,
     const int& num_max_tokens_per_rank, const int& num_tokens, const int& num_topk,
@@ -224,7 +224,7 @@ static MegaMoESM90Config get_mega_moe_cooperative_config_sm90(
         num_experts, hidden,
         block_m, block_n, block_k,
         num_dispatch_threads / 32, num_epilogue_threads / 32,
-        /*cd_stages=*/2);
+        /*cd_stages=*/1);
 
     const auto config = MegaMoESM90Config {
         block_m, block_n, block_k,

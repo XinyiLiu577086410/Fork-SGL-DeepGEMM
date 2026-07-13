@@ -85,6 +85,9 @@ public:
         return fmt::format(R"(
 // JIT cache key: bump this comment to invalidate the cache when
 // sm90_fp8_mega_moe_cooperative.cuh changes in a way the template args don't capture.
+// cooperative_v44_cd_single_stage4: CD staging is single-buffered; pending L1
+//   output TMA stores are flushed immediately before the next epilogue overwrites
+//   the CD buffer, freeing SMEM so the A/B/SFA pipeline can grow from 3 to 4 stages.
 // cooperative_v43_kt_overlap_view: timeline profiler records only Dispatch
 //   and Math WG1 tracks. Math WG1 emits coarse expert_compute ranges with
 //   local_expert/m/n metadata instead of per-K/barrier/TMA micro-events.
@@ -413,7 +416,7 @@ static void sm90_fp8_mega_moe_cooperative(
             num_experts, hidden,
             config.block_m, config.block_n, config.block_k,
             config.num_dispatch_threads / 32, config.num_epilogue_threads / 32,
-            /*cd_stages=*/2);
+            /*cd_stages=*/1);
         kernel_config.num_stages = num_stages;
         kernel_config.smem_size = base_smem_size + timeline_smem_bytes;
     }

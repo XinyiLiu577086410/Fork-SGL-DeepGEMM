@@ -352,11 +352,10 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
     // L2 BF16 (BLOCK_M * BLOCK_N * 2 bytes).  The tile covers all BLOCK_M rows
     // and the full N; each warpgroup writes its own 128-col half (N-split)
     // within that single staging tile.
-    // CD output is DOUBLE-BUFFERED: while one buffer's tile is being TMA-stored to
-    // HBM, the next tile's MMA + epilogue writes the other buffer, overlapping the
-    // store latency with compute. kNumCDStages buffers; the host pipeline config
-    // accounts for the 2x CD region (one fewer GEMM stage in exchange).
-    constexpr uint32_t kNumCDStages     = 2;
+    // CD output is SINGLE-BUFFERED to free SMEM for one more A/B pipeline stage.
+    // A pending L1 CD TMA store is allowed to overlap the next tile's TMA+MMA,
+    // but it must be completed before the next epilogue overwrites smem_cd.
+    constexpr uint32_t kNumCDStages     = 1;
     constexpr uint32_t SMEM_CD_L1_SIZE  = BLOCK_M * L1_OUT_BLOCK_N * sizeof(cutlass::float_e4m3_t);
     constexpr uint32_t SMEM_CD_L2_SIZE  = BLOCK_M * BLOCK_N * sizeof(nv_bfloat16);
     constexpr uint32_t SMEM_CD_BUF_SIZE = math::constexpr_align(
@@ -386,7 +385,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
         smem_buffer, SMEM_EXPERT_COUNT_SIZE + SMEM_SEND_BUFFER_SIZE);
 
     // CD output is shared by L1 (FP8) and L2 (BF16); reinterpret-cast as needed.
-    // Double-buffered: smem_cd_l1(buf)/smem_cd_l2(buf) select buffer `buf` in {0,1}.
+    // Single-buffered: smem_cd_l1(buf)/smem_cd_l2(buf) always select buffer 0.
     auto smem_cd_l1 = utils::PatternVisitor([=](const uint32_t& buf) {
         return reinterpret_cast<cutlass::float_e4m3_t*>(
             math::advance_ptr(smem_gemm_base, buf * SMEM_CD_BUF_SIZE));
@@ -1059,6 +1058,21 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
         bool l1_store_pending              = false;
         uint32_t l1_pending_pool_block_idx = 0;
         uint32_t l1_pending_n_block_idx    = 0;
+        const auto flush_l1_store_pending = [&]() {
+            if (l1_store_pending) {
+                ptx::tma_store_wait<0>();
+                ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
+                if (epilogue_warp_idx == 0 and cute::elect_one_sync()) {
+                    kt_trace::mark<kEnableTimeline>(
+                        timeline_track, kt::event::sync_arrive, sched::BlockPhase::Linear1,
+                        kt_trace::kTagL2MaskPublish, 0, false, timeline_sample_stride);
+                    ptx::red_or_rel_gpu(
+                        workspace.get_l2_arrival_mask_ptr(l1_pending_pool_block_idx),
+                        1ull << l1_pending_n_block_idx);
+                }
+                l1_store_pending = false;
+            }
+        };
         while (true) {
             CUTE_TIE_DECL(scheduler.get_next_block(), block_phase, local_expert_idx, m_block_idx, n_block_idx);
             if (block_phase == sched::BlockPhase::None)
@@ -1072,9 +1086,9 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
             const uint32_t valid_m        = scheduler.template get_valid_m<false>();
             const uint32_t pool_block_idx = scheduler.get_current_pool_block_offset() + m_block_idx;
             const uint32_t m_idx          = pool_block_idx * BLOCK_M;
-            // Double-buffered CD staging tile: alternate per tile so the previous
-            // tile's L1 TMA store can drain in the background while this tile's
-            // MMA + epilogue fills the other buffer.
+            // Single-buffered CD staging tile. A pending L1 TMA store may drain
+            // while this tile's TMA+MMA runs, but must be flushed before this
+            // tile's epilogue writes smem_cd.
             const uint32_t cd_buf = pos % kNumCDStages;
             const uint32_t n_idx  = n_block_idx * BLOCK_N;
 
@@ -1084,17 +1098,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
             // Scheduler emits all L1 blocks of a wave, then all L2 blocks, so this
             // fires at the transition.
             if (block_phase == sched::BlockPhase::Linear2 and l1_store_pending) {
-                ptx::tma_store_wait<0>();
-                ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
-                if (epilogue_warp_idx == 0 and cute::elect_one_sync()) {
-                    kt_trace::mark<kEnableTimeline>(
-                        timeline_track, kt::event::sync_arrive, sched::BlockPhase::Linear1,
-                        kt_trace::kTagL2MaskPublish, 0, false, timeline_sample_stride);
-                    ptx::red_or_rel_gpu(
-                        workspace.get_l2_arrival_mask_ptr(l1_pending_pool_block_idx),
-                        1ull << l1_pending_n_block_idx);
-                }
-                l1_store_pending = false;
+                flush_l1_store_pending();
             }
 
             kt_trace::begin_expert_compute<kEnableTimeline>(
@@ -1494,6 +1498,10 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                 // 128-wide staging tile at column offset `wg_out_col_off`.
                 constexpr uint32_t WG_OUT_BLOCK_N = L1WGMMA::N / 2; // 64 output cols/WG
                 const uint32_t wg_out_col_off     = epilogue_wg_idx * WG_OUT_BLOCK_N;
+                // Single CD buffer: the previous L1 output TMA store may still be
+                // reading smem_cd. Wait as late as possible, immediately before
+                // this epilogue overwrites the shared CD staging tile.
+                flush_l1_store_pending();
                 auto* smem_cd_l1_buf              = smem_cd_l1[cd_buf];
                 #pragma unroll
                 for (uint32_t p = 0; p < kNumPairs; ++p) {
@@ -1556,25 +1564,11 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                 }
                 __syncwarp();
 
-                // DOUBLE-BUFFERED store/compute overlap: do NOT wait for THIS tile's
-                // store here. Both WGs rendezvous (256-thread) so this buffer's store
-                // has been fully issued, then we retire the PREVIOUS pending L1 store:
-                // tma_store_wait<1> guarantees at most 1 store in flight (i.e. the
-                // previous one — same buffer two tiles ago — has completed), so its
-                // arrival-mask bit is now safe to publish to L2. This tile's own store
-                // keeps draining in the background while the next tile's MMA runs.
+                // Single-buffered store/compute overlap: do NOT wait for THIS tile's
+                // store here. The next tile can still run TMA+MMA while the store
+                // drains; it will flush this pending store immediately before the
+                // next epilogue reuses smem_cd, or at the L1->L2 transition.
                 ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
-                if (l1_store_pending) {
-                    ptx::tma_store_wait<1>();
-                    if (epilogue_warp_idx == 0 and cute::elect_one_sync()) {
-                        kt_trace::mark<kEnableTimeline>(
-                            timeline_track, kt::event::sync_arrive, block_phase,
-                            kt_trace::kTagL2MaskPublish, 0, false, timeline_sample_stride);
-                        ptx::red_or_rel_gpu(
-                            workspace.get_l2_arrival_mask_ptr(l1_pending_pool_block_idx),
-                            1ull << l1_pending_n_block_idx);
-                    }
-                }
                 l1_store_pending          = true;
                 l1_pending_pool_block_idx = pool_block_idx;
                 l1_pending_n_block_idx    = n_block_idx;
@@ -1605,6 +1599,11 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
                 // So here we scatter the RAW (unweighted) L2 output as bf16; the GEMM
                 // accumulator's single bf16 cast is the L2 GEMM's own bf16 output.
                 // STSM into smem_cd_l2 (BF16). Reuse SM100 column-swizzle layout.
+                // Defensive flush before any L2 epilogue write to the shared CD
+                // buffer. In the normal scheduler order the L1->L2 transition
+                // above has already flushed this, but keep the overwrite rule
+                // local to every CD writer.
+                flush_l1_store_pending();
                 #pragma unroll
                 for (uint32_t i = 0; i < kAccumPerThread / 8; ++i) {
                     // Each i consumes 8 floats (one 16x256b chunk in SM100 terms).
@@ -1697,19 +1696,7 @@ sm90_fp8_mega_moe_cooperative_impl(void* y,
 
         // Flush any still-pending L1 store (e.g. a wave that ended on L1 blocks):
         // ensure it lands in HBM and its arrival-mask bit is published.
-        if (l1_store_pending) {
-            ptx::tma_store_wait<0>();
-            ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
-            if (epilogue_warp_idx == 0 and cute::elect_one_sync()) {
-                kt_trace::mark<kEnableTimeline>(
-                    timeline_track, kt::event::sync_arrive, sched::BlockPhase::Linear1,
-                    kt_trace::kTagL2MaskPublish, 0, false, timeline_sample_stride);
-                ptx::red_or_rel_gpu(
-                    workspace.get_l2_arrival_mask_ptr(l1_pending_pool_block_idx),
-                    1ull << l1_pending_n_block_idx);
-            }
-            l1_store_pending = false;
-        }
+        flush_l1_store_pending();
 
         // ---------------- COMBINE ----------------
         // NVLink barrier first: signals remote ranks that this rank's GEMM
