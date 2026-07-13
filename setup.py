@@ -37,6 +37,7 @@ build_include_dirs = [
     f'{CUDA_HOME}/include',
     f'{CUDA_HOME}/include/cccl',
     'deep_gemm/include',
+    'third-party/kernel-tracer/include',
     'third-party/cutlass/include',
     'third-party/fmt/include',
 ]
@@ -163,6 +164,15 @@ class CustomBuildPy(build_py):
 
             # Copy the directory
             shutil.copytree(src_dir, dst_dir)
+
+        # Copy kernel-tracer headers into the package include tree so runtime
+        # JIT kernels can include <kt/*.cuh> from both source trees and wheels.
+        kt_src_dir = os.path.join(current_dir, 'third-party/kernel-tracer/include/kt')
+        kt_dst_dir = os.path.join(build_include_dir, 'kt')
+        if os.path.exists(kt_src_dir):
+            if os.path.exists(kt_dst_dir):
+                shutil.rmtree(kt_dst_dir)
+            shutil.copytree(kt_src_dir, kt_dst_dir)
 
 
 class CachedWheelsCommand(_bdist_wheel):
