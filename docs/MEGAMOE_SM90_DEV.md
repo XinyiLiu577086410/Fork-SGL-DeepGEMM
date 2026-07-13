@@ -1,5 +1,26 @@
 # MEGAMOE SM90 开发日志
 
+## 变更提交索引
+
+说明：
+
+- Git commit 本身不保存“创建时所在 branch”。下表的 branch 是当前仓库可见的开发/落地分支，或该 commit 仍被包含的 PR 分支。
+- `未保留` 表示当时使用过临时插桩或临时脚本，但最终代码没有保留；只有实验记录随对应 commit 入库。
+- `待回填` 表示该文档整理提交尚未生成 commit hash；下一次索引维护提交会回填。
+
+| 变更 | Branch | Commit | 状态/说明 |
+| --- | --- | --- | --- |
+| PR360 原始 SM90 MegaMoE cooperative 基线 | `sm90-mega-moe-pingpong-coop`, `remotes/pr-360/sm90-mega-moe-pingpong-coop` | `f701b75e44083052f6870dd3ccba3bc6d902f64b` | `Merge per128 kernel into sm90-mega-moe-pingpong-coop` |
+| L2 A readiness 改为按 K-block 消费；H200 K0 latency/A-B 结果记录 | `codex/sm90-megamoe-clean-dev` | `d8c2e16e9ce82fb75842d00a96dd5b2e76913e93` | 生产代码保留 per-K readiness；cycle-counter 插桩未保留 |
+| HBM timeline profiler 第一版、scope v2、GLM5.1 timeline sweep、Math WG 空白细分 | `codex/sm90-megamoe-clean-dev` | `d182521cfa6674a7725fb7ce35e793b847b42bd9` | 后续已被新的 profiler 方向替换 |
+| SMEM ring timeline buffer、timeline sampling v37 K-loop tile stride | `codex/sm90-megamoe-clean-dev` | `d684f975f9d249b52e79033992f9dd5a169b2238` | profiler 基础设施提交 |
+| 细化 SM90 MegaMoE timeline events | `codex/sm90-megamoe-clean-dev` | `2e65b948f34c1f48b8fd27918cb5aebada3c0aed` | profiler 事件整理提交 |
+| 移除 legacy SM90 MegaMoE timeline profiler | `codex/sm90-megamoe-clean-dev` | `515d3ee066dbafaea5459cbdf599a55a52f04481` | 当前 `HEAD` |
+| `DeepEP`/`kernel-tracer` submodule 化和 KT include 接入 | `codex/sm90-megamoe-clean-dev` | `283a1293c8068a5cdeecff7989612e8c85a1886a` | `third-party/DeepEP`、`third-party/kernel-tracer` gitlink；build/JIT 加入 KT include path |
+| SM90 MegaMoE KT tracing 和 dispatch pull 双缓冲 | `codex/sm90-megamoe-clean-dev` | `272c94882deddf03d1dc6b75b9cae258b7279188` | KT fixed-track timeline、decode/smoke tooling、benchmark timeline flags；dispatch pull 使用双 SMEM staging |
+| GLM5.2 H200 baseline 文档和维护版 sweep runner | `codex/sm90-megamoe-clean-dev` | `05362dbffb174308182d663da46376956828372d` | 固定 GLM5.2 shape；2/4/8 卡 sweep runner；4 卡 H200 baseline 结果文档 |
+| 文档移入 `docs/`、`profile_results/` ignore、开发日志提交索引 | `codex/sm90-megamoe-clean-dev` | 待回填 | 本次文档/目录整理提交会生成 hash |
+
 ### 2026-07-02：SM90 cooperative L2 A readiness 改为按 K-block 消费
 
 #### 背景
@@ -647,7 +668,7 @@ git diff --check
 python3 -m py_compile scripts/decode_sm90_megamoe_timeline.py \
   scripts/run_sm90_megamoe_timeline_smoke.py
 python3 scripts/decode_sm90_megamoe_timeline.py \
-  ncu_profiles/sm90_megamoe_timeline/sm90_megamoe_timeline_smoke.pt \
+  profile_results/kt/sm90_megamoe_timeline/sm90_megamoe_timeline_smoke.pt \
   --summary-json /tmp/sm90_megamoe_timeline_old.summary.json
 ```
 
@@ -748,14 +769,14 @@ math_accum    count=32  avg=0.464 us
 本地回传文件：
 
 ```text
-ncu_profiles/sm90_megamoe_timeline/sm90_megamoe_scope_timeline_smoke.pt
-ncu_profiles/sm90_megamoe_timeline/sm90_megamoe_scope_timeline_smoke.csv
-ncu_profiles/sm90_megamoe_timeline/sm90_megamoe_scope_timeline_smoke.json
-ncu_profiles/sm90_megamoe_timeline/sm90_megamoe_scope_timeline_smoke.summary.json
-ncu_profiles/sm90_megamoe_timeline/sm90_megamoe_scope_timeline_sm16.pt
-ncu_profiles/sm90_megamoe_timeline/sm90_megamoe_scope_timeline_sm16.csv
-ncu_profiles/sm90_megamoe_timeline/sm90_megamoe_scope_timeline_sm16.json
-ncu_profiles/sm90_megamoe_timeline/sm90_megamoe_scope_timeline_sm16.summary.json
+profile_results/kt/sm90_megamoe_timeline/sm90_megamoe_scope_timeline_smoke.pt
+profile_results/kt/sm90_megamoe_timeline/sm90_megamoe_scope_timeline_smoke.csv
+profile_results/kt/sm90_megamoe_timeline/sm90_megamoe_scope_timeline_smoke.json
+profile_results/kt/sm90_megamoe_timeline/sm90_megamoe_scope_timeline_smoke.summary.json
+profile_results/kt/sm90_megamoe_timeline/sm90_megamoe_scope_timeline_sm16.pt
+profile_results/kt/sm90_megamoe_timeline/sm90_megamoe_scope_timeline_sm16.csv
+profile_results/kt/sm90_megamoe_timeline/sm90_megamoe_scope_timeline_sm16.json
+profile_results/kt/sm90_megamoe_timeline/sm90_megamoe_scope_timeline_sm16.summary.json
 ```
 
 ### 2026-07-06：4 卡 GLM5.1 shape timeline sweep
@@ -867,7 +888,7 @@ tokens=4096  recv=24347  experts=64   1997.3 us  613.6 TFLOPS  1006 GB/s
 本地回传目录：
 
 ```text
-ncu_profiles/sm90_megamoe_timeline/timeline_glm51_4gpu_20260706_warm/
+profile_results/kt/sm90_megamoe_timeline/timeline_glm51_4gpu_20260706_warm/
 ```
 
 该目录包含每个 token/rank 的 `.pt`、`.csv`、Perfetto `.json`、`.summary.json`，
@@ -1020,7 +1041,7 @@ tokens=4096:
 本地回传目录：
 
 ```text
-ncu_profiles/sm90_megamoe_timeline/timeline_glm51_4gpu_20260706_mathgap_warm/
+profile_results/kt/sm90_megamoe_timeline/timeline_glm51_4gpu_20260706_mathgap_warm/
 ```
 
 ## 2026-07-06 SMEM ring timeline buffer
@@ -1148,7 +1169,7 @@ venv = /root/dg-venv
 
 ```bash
 rsync -avR -e 'ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null' \
-  MEGAMOE_SM90_DEV.md \
+  docs/MEGAMOE_SM90_DEV.md \
   csrc/jit_kernels/impls/sm90_fp8_mega_moe_cooperative.hpp \
   deep_gemm/include/deep_gemm/impls/sm90_fp8_mega_moe_cooperative.cuh \
   deep_gemm/mega/__init__.py \
@@ -1234,7 +1255,7 @@ saved .pt files are compacted before decode, so decoded capacity equals raw_coun
 本地回传目录：
 
 ```text
-ncu_profiles/sm90_megamoe_timeline/timeline_glm5_4gpu_smem_ring_stride8_20260706/
+profile_results/kt/sm90_megamoe_timeline/timeline_glm5_4gpu_smem_ring_stride8_20260706/
 ```
 
 ## 2026-07-06 timeline sampling v37：改为 K-loop tile stride
@@ -1388,5 +1409,5 @@ unique math block scopes = 200
 本地回传目录：
 
 ```text
-ncu_profiles/sm90_megamoe_timeline/timeline_glm5_4gpu_k_tile_stride8_20260706/
+profile_results/kt/sm90_megamoe_timeline/timeline_glm5_4gpu_k_tile_stride8_20260706/
 ```

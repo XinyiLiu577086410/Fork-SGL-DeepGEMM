@@ -20,5 +20,8 @@ deep_gemm/include/cutlass
 # Generated stub files
 stubs/
 
+# Local profiling and benchmark artifacts
+/profile_results/
+
 # Symlinks to compiled extensions
 deep_gemm/*.so
