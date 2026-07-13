@@ -2,6 +2,8 @@
 
 #include <torch/python.h>
 #include <cstdlib>
+#include <cstdint>
+#include <limits>
 #include <string>
 
 #include "../../jit/compiler.hpp"
@@ -12,10 +14,15 @@
 
 #include <deep_gemm/layout/mega_moe.cuh>
 #include <deep_gemm/layout/sym_buffer.cuh>
+#include <kt/device.cuh>
 
 #include "../heuristics/sm90_mega_moe.hpp"
 
 namespace deep_gemm {
+
+static constexpr uint64_t kSM90MegaMoEKTTraceMagic = 0x4b544d4547410001ull;
+static constexpr int64_t kSM90MegaMoEKTTraceVersion = 1;
+static constexpr int64_t kSM90MegaMoEKTTraceHeaderWords = 16;
 
 // ============================================================================
 // SM90 (Hopper) FP8 MegaMoE host runtime — cooperative kernel
@@ -66,6 +73,9 @@ public:
         CUtensorMap tensor_map_l2_acts_sf;
         CUtensorMap tensor_map_l2_weights;
         const float* l2_weights_sf;
+        kt::DeviceView timeline_view;
+        uint32_t timeline_sample_stride;
+        uint32_t timeline_smem_records_per_track;
 
         // Launch configs
         LaunchArgs launch_args;
@@ -75,6 +85,15 @@ public:
         return fmt::format(R"(
 // JIT cache key: bump this comment to invalidate the cache when
 // sm90_fp8_mega_moe_cooperative.cuh changes in a way the template args don't capture.
+// cooperative_v43_kt_overlap_view: timeline profiler records only Dispatch
+//   and Math WG1 tracks. Math WG1 emits coarse expert_compute ranges with
+//   local_expert/m/n metadata instead of per-K/barrier/TMA micro-events.
+// cooperative_v42_dispatch_pull_db: dispatch token pull uses two per-warp SMEM
+//   staging buffers, overlapping the next remote token TMA load with the
+//   previous token's SMEM->HBM TMA store before publishing L1 readiness.
+// cooperative_v41_kt_timeline: optional SM90 MegaMoE timeline profiler rewritten
+//   on top of kernel_tracer (kt): fixed per-track HBM buffers, optional per-CTA
+//   shared-memory staging, generic kt EventId records, and host-side decode.
 // cooperative_v31_per_k_l2_ready: L2 A readiness is consumed per activation
 //   K-block, using one L1 output N-block bit per L2 BLOCK_K slice.
 // cooperative_v29_epgather_fma: intra-rank accumulate uses __fmaf_rn (1 rounding) to
@@ -200,7 +219,8 @@ static void __instantiate_kernel() {{
         {}, {}, {},
         {}, {},
         {},
-        {}, {}
+        {}, {},
+        {}
     >);
 }};
 )",
@@ -216,7 +236,8 @@ static void __instantiate_kernel() {{
     args.launch_args.grid_dim.first, args.num_ranks,
     to_string(args.activation_clamp),
     args.fast_math ? "true" : "false",
-    args.config.l2_nmajor_schedule ? "true" : "false");
+    args.config.l2_nmajor_schedule ? "true" : "false",
+    args.timeline_view.enabled ? "true" : "false");
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
@@ -233,7 +254,10 @@ static void __instantiate_kernel() {{
             args.tensor_map_l2_acts,
             args.tensor_map_l2_acts_sf,
             args.tensor_map_l2_weights,
-            args.l2_weights_sf
+            args.l2_weights_sf,
+            args.timeline_view,
+            args.timeline_sample_stride,
+            args.timeline_smem_records_per_track
         ));
     }
 };
@@ -251,7 +275,8 @@ static void sm90_fp8_mega_moe_cooperative(
     const int& num_tokens, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
     const float& activation_clamp,
-    const bool& fast_math
+    const bool& fast_math,
+    const std::optional<torch::Tensor>& timeline_buffer
 ) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
@@ -318,6 +343,81 @@ static void sm90_fp8_mega_moe_cooperative(
     if (cumulative_local_expert_recv_stats.has_value())
         cumulative_local_expert_recv_stats_ptr = cumulative_local_expert_recv_stats->data_ptr<int>();
 
+    kt::DeviceView timeline_view{};
+    uint32_t timeline_sample_stride = 1;
+    uint32_t timeline_smem_records_per_track = 0;
+    uint32_t timeline_smem_bytes = 0;
+    if (timeline_buffer.has_value()) {
+        DG_HOST_ASSERT(timeline_buffer->scalar_type() == torch::kInt64);
+        DG_HOST_ASSERT(timeline_buffer->is_cuda());
+        DG_HOST_ASSERT(timeline_buffer->is_contiguous());
+        DG_HOST_ASSERT(timeline_buffer->dim() == 1);
+        DG_HOST_ASSERT(timeline_buffer->numel() >= kSM90MegaMoEKTTraceHeaderWords);
+
+        int64_t header[kSM90MegaMoEKTTraceHeaderWords];
+        DG_CUDA_RUNTIME_CHECK(cudaMemcpy(
+            header,
+            timeline_buffer->data_ptr<int64_t>(),
+            sizeof(header),
+            cudaMemcpyDeviceToHost));
+        DG_HOST_ASSERT(static_cast<uint64_t>(header[0]) == kSM90MegaMoEKTTraceMagic);
+        DG_HOST_ASSERT(header[1] == kSM90MegaMoEKTTraceVersion);
+        const auto num_ctas = header[2];
+        const auto groups_per_cta = header[3];
+        const auto num_tracks = header[4];
+        const auto records_per_track = header[5];
+        const auto sample_stride = header[6];
+        const auto smem_records_per_track = header[7];
+        const auto records_offset = header[8];
+        const auto counts_offset = header[9];
+        const auto overflows_offset = header[10];
+        const auto target_cta = header[11];
+        const auto target_group = header[12];
+        const auto total_words = header[13];
+        DG_HOST_ASSERT(num_ctas > 0 and groups_per_cta > 0 and num_tracks == num_ctas * groups_per_cta);
+        DG_HOST_ASSERT(records_per_track > 0 and sample_stride > 0 and smem_records_per_track >= 0);
+        DG_HOST_ASSERT(records_offset >= kSM90MegaMoEKTTraceHeaderWords);
+        DG_HOST_ASSERT(counts_offset > records_offset and overflows_offset > counts_offset);
+        DG_HOST_ASSERT(total_words == timeline_buffer->numel());
+        DG_HOST_ASSERT(num_tracks <= std::numeric_limits<uint32_t>::max());
+        DG_HOST_ASSERT(records_per_track <= std::numeric_limits<uint32_t>::max());
+        DG_HOST_ASSERT(groups_per_cta <= std::numeric_limits<uint32_t>::max());
+        DG_HOST_ASSERT(sample_stride <= std::numeric_limits<uint32_t>::max());
+        DG_HOST_ASSERT(smem_records_per_track <= std::numeric_limits<uint32_t>::max());
+        DG_HOST_ASSERT(target_cta >= std::numeric_limits<int32_t>::min() and target_cta <= std::numeric_limits<int32_t>::max());
+        DG_HOST_ASSERT(target_group >= std::numeric_limits<int32_t>::min() and target_group <= std::numeric_limits<int32_t>::max());
+
+        auto* timeline_words = reinterpret_cast<uint64_t*>(timeline_buffer->data_ptr<int64_t>());
+        timeline_view = {
+            timeline_words + records_offset,
+            reinterpret_cast<uint32_t*>(timeline_words + counts_offset),
+            reinterpret_cast<uint32_t*>(timeline_words + overflows_offset),
+            static_cast<uint32_t>(num_tracks),
+            static_cast<uint32_t>(records_per_track),
+            static_cast<uint32_t>(groups_per_cta),
+            true,
+            static_cast<int32_t>(target_cta),
+            static_cast<int32_t>(target_group),
+        };
+        timeline_sample_stride = static_cast<uint32_t>(sample_stride);
+        timeline_smem_records_per_track = static_cast<uint32_t>(smem_records_per_track);
+        timeline_smem_bytes = static_cast<uint32_t>(
+            kt::shared_memory_bytes(static_cast<uint32_t>(groups_per_cta), timeline_smem_records_per_track));
+    }
+
+    auto kernel_config = config;
+    if (timeline_smem_bytes != 0) {
+        DG_HOST_ASSERT(SM90ArchSpec::smem_capacity > timeline_smem_bytes);
+        const auto [num_stages, base_smem_size] = get_pipeline_config_for_mega_moe_sm90(
+            SM90ArchSpec::smem_capacity - timeline_smem_bytes,
+            num_experts, hidden,
+            config.block_m, config.block_n, config.block_k,
+            config.num_dispatch_threads / 32, config.num_epilogue_threads / 32,
+            /*cd_stages=*/2);
+        kernel_config.num_stages = num_stages;
+        kernel_config.smem_size = base_smem_size + timeline_smem_bytes;
+    }
+
     // Launch
     const auto num_sms = device_runtime->get_num_sms();
     const SM90FP8MegaMoECooperativeRuntime::Args args = {
@@ -327,7 +427,7 @@ static void sm90_fp8_mega_moe_cooperative(
         .num_ranks = num_ranks,
         .activation_clamp = activation_clamp,
         .fast_math = fast_math,
-        .config = config,
+        .config = kernel_config,
         .y = y.data_ptr(),
         .cumulative_local_expert_recv_stats = cumulative_local_expert_recv_stats_ptr,
         .num_tokens = num_tokens,
@@ -341,8 +441,11 @@ static void sm90_fp8_mega_moe_cooperative(
         .tensor_map_l2_acts_sf = tensor_map_l2_acts_sf,
         .tensor_map_l2_weights = tensor_map_l2_weights,
         .l2_weights_sf = l2_weights_sf.data_ptr<float>(),
-        .launch_args = LaunchArgs(num_sms, config.num_dispatch_threads + config.num_non_epilogue_threads + config.num_epilogue_threads,
-                                  config.smem_size, config.cluster_size)
+        .timeline_view = timeline_view,
+        .timeline_sample_stride = timeline_sample_stride,
+        .timeline_smem_records_per_track = timeline_smem_records_per_track,
+        .launch_args = LaunchArgs(num_sms, kernel_config.num_dispatch_threads + kernel_config.num_non_epilogue_threads + kernel_config.num_epilogue_threads,
+                                  kernel_config.smem_size, kernel_config.cluster_size)
     };
     const auto code = SM90FP8MegaMoECooperativeRuntime::generate(args);
     const auto runtime = compiler->build("sm90_fp8_mega_moe_cooperative", code);

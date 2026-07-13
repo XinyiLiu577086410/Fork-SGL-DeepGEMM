@@ -118,10 +118,12 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe_sm90(
     constexpr int kSmemAlignment = 1024;
 
     // Dispatch region (same as SM100)
+    constexpr int kNumDispatchPullStages = 2;
     const int smem_expert_count_size = align(
         num_experts * static_cast<int>(sizeof(uint32_t)), kSmemAlignment);
     const int smem_send_buffers_size = align(
-        static_cast<int>(layout::Buffer(layout::Data(hidden), num_dispatch_warps, 1).get_num_bytes()),
+        static_cast<int>(layout::Buffer(
+            layout::Data(hidden), num_dispatch_warps, kNumDispatchPullStages).get_num_bytes()),
         kSmemAlignment);
     const int smem_dispatch_size = smem_expert_count_size + smem_send_buffers_size;
 

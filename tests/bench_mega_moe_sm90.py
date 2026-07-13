@@ -16,6 +16,7 @@ import random
 import sys
 import torch
 import torch.distributed as dist
+from pathlib import Path
 from typing import Tuple
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -719,6 +720,15 @@ def _run_one_config(args, num_tokens, num_max_tokens_per_rank,
     _kernel = os.environ.get('DG_SM90_MOE_KERNEL', 'auto')
     _moe_fn = {'auto': deep_gemm.fp8_mega_moe,
                'cooperative': deep_gemm.fp8_mega_moe_cooperative}[_kernel]
+    timeline_buffer = None
+    if args.timeline_events > 0:
+        timeline_buffer = deep_gemm.make_sm90_mega_moe_timeline_buffer(
+            num_events=args.timeline_events,
+            sample_stride=args.timeline_sample_stride,
+            smem_records_per_track=args.timeline_smem_records_per_track,
+            target_cta=args.timeline_target_cta,
+            target_group=args.timeline_target_group,
+        )
 
     # Stage inputs once; bench-loop re-copies them each call (bench helper expects
     # an idempotent ``fn``).
@@ -739,6 +749,7 @@ def _run_one_config(args, num_tokens, num_max_tokens_per_rank,
                 activation='swiglu',
                 activation_clamp=activation_clamp,
                 fast_math=fast_math,
+                timeline_buffer=timeline_buffer,
             )
         finally:
             if use_masked_hint:
@@ -780,6 +791,11 @@ def _run_one_config(args, num_tokens, num_max_tokens_per_rank,
     t_sm90 = _bench_e2e(run_sm90, num_warmups=5, num_tests=args.num_tests)
     t_sm90_e2e = t_sm90  # single end-to-end CUDA-event time; used everywhere
     dist.barrier()
+
+    if timeline_buffer is not None and args.timeline_output_dir and rank_idx == args.timeline_save_rank:
+        output_dir = Path(args.timeline_output_dir) / f'tokens_{num_tokens}'
+        output_dir.mkdir(parents=True, exist_ok=True)
+        torch.save(timeline_buffer.detach().cpu(), output_dir / f'sm90_megamoe_kt_timeline_rank{rank_idx}.pt')
 
     # Count tokens that landed on this rank for stats
     gathered_topk_idx = uneven_all_gather(topk_idx, group=group)
@@ -1031,7 +1047,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         f'SM90 MegaMoE bench: ranks={num_ranks} hidden={args.hidden} '
         f'ih={args.intermediate_hidden} experts={args.num_experts} topk={args.num_topk} '
         f'masked_ratio={args.masked_ratio} fast_math={bool(args.fast_math)} '
-        f'baseline={bool(args.baseline)}',
+        f'baseline={bool(args.baseline)} timeline_events={args.timeline_events}',
         once_in_node=True,
     )
 
@@ -1085,6 +1101,20 @@ if __name__ == '__main__':
     parser.add_argument('--fast-math', type=int, default=1)
     parser.add_argument('--num-tests', type=int, default=1,
                         help='Timed CUDA-event iterations for the fused kernel (default 1 = single shot)')
+    parser.add_argument('--timeline-events', type=int, default=0,
+                        help='Enable KT timeline tracing with this approximate total event budget')
+    parser.add_argument('--timeline-sample-stride', type=int, default=1,
+                        help='KT per-K tile deterministic sample stride')
+    parser.add_argument('--timeline-smem-records-per-track', type=int, default=8,
+                        help='KT shared-memory staging records per track')
+    parser.add_argument('--timeline-target-cta', type=int, default=0,
+                        help='KT target CTA/SM (-1 traces all CTAs)')
+    parser.add_argument('--timeline-target-group', type=int, default=-1,
+                        help='KT target role/warp group (-1 traces all groups in target CTA)')
+    parser.add_argument('--timeline-output-dir', type=str, default='',
+                        help='If set, save the KT raw tensor for each token batch under this directory')
+    parser.add_argument('--timeline-save-rank', type=int, default=0,
+                        help='Rank that saves the KT raw tensor when --timeline-output-dir is set')
     parser.add_argument('--baseline', action='store_true',
                         help='Also benchmark the DeepEP + TileLang unfused baseline '
                              'and report speedup (needs EP_DISABLE_GIN=1 single-node)')

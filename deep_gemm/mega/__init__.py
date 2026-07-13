@@ -13,6 +13,76 @@ except Exception as exception:
 
 from .. import _C
 
+SM90_MEGAMOE_TIMELINE_MAGIC = 0x4b544d4547410001
+SM90_MEGAMOE_TIMELINE_VERSION = 1
+SM90_MEGAMOE_TIMELINE_HEADER_WORDS = 16
+SM90_MEGAMOE_TIMELINE_GROUPS_PER_CTA = 16
+
+
+def make_sm90_mega_moe_timeline_buffer(num_events: int = 1 << 20,
+                                       sample_stride: int = 1,
+                                       smem_records_per_track: int = 8,
+                                       target_cta: int = 0,
+                                       target_group: int = -1,
+                                       num_ctas: Optional[int] = None,
+                                       groups_per_cta: int = SM90_MEGAMOE_TIMELINE_GROUPS_PER_CTA,
+                                       records_per_track: Optional[int] = None) -> torch.Tensor:
+    """Allocate a kt fixed-track buffer for the SM90 MegaMoE timeline trace.
+
+    The returned CUDA int64 tensor contains a small header followed by kt's
+    host-visible ABI:
+
+    - ``uint64 records[num_tracks * records_per_track]``
+    - ``uint32 counts[num_tracks]``
+    - ``uint32 overflows[num_tracks]``
+
+    ``sample_stride`` deterministically samples per-K tile events while keeping
+    block/lifecycle scopes. ``target_cta`` defaults to CTA/SM 0 to keep tracing
+    overhead low.
+    """
+    assert num_events > 0
+    assert sample_stride > 0
+    assert smem_records_per_track >= 0
+    assert groups_per_cta > 0
+    if num_ctas is None:
+        num_ctas = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    assert num_ctas > 0
+
+    num_tracks = num_ctas * groups_per_cta
+    if records_per_track is None:
+        records_per_track = max(1, (num_events + num_tracks - 1) // num_tracks)
+    assert records_per_track > 0
+
+    records_words = num_tracks * records_per_track
+    counts_words = (num_tracks + 1) // 2
+    overflows_words = (num_tracks + 1) // 2
+    records_offset = SM90_MEGAMOE_TIMELINE_HEADER_WORDS
+    counts_offset = records_offset + records_words
+    overflows_offset = counts_offset + counts_words
+    total_words = overflows_offset + overflows_words
+
+    buffer = torch.zeros((total_words,), dtype=torch.int64, device='cuda')
+    header = torch.tensor([
+        SM90_MEGAMOE_TIMELINE_MAGIC,
+        SM90_MEGAMOE_TIMELINE_VERSION,
+        num_ctas,
+        groups_per_cta,
+        num_tracks,
+        records_per_track,
+        sample_stride,
+        smem_records_per_track,
+        records_offset,
+        counts_offset,
+        overflows_offset,
+        target_cta,
+        target_group,
+        total_words,
+        0,
+        0,
+    ], dtype=torch.int64, device='cuda')
+    buffer[:SM90_MEGAMOE_TIMELINE_HEADER_WORDS].copy_(header)
+    return buffer
+
 
 class SymmBuffer:
     def __init__(self, group: dist.ProcessGroup,
@@ -166,7 +236,8 @@ def fp8_mega_moe(y: torch.Tensor,
                  recipe: Tuple[int, int, int] = (128, 128, 128),
                  activation: str = 'swiglu',
                  activation_clamp: Optional[float] = None,
-                 fast_math: bool = True):
+                 fast_math: bool = True,
+                 timeline_buffer: Optional[torch.Tensor] = None):
     """SM90 (Hopper) MegaMoE entry point.
 
     Expects FP8 e4m3 weights and block-(128, 128) float scale factors. Backed by
@@ -186,7 +257,8 @@ def fp8_mega_moe(y: torch.Tensor,
         sym_buffer.num_experts, sym_buffer.num_topk,
         recipe,
         activation, activation_clamp,
-        fast_math
+        fast_math,
+        timeline_buffer
     )
 
 
@@ -198,7 +270,8 @@ def fp8_mega_moe_cooperative(y: torch.Tensor,
                              recipe: Tuple[int, int, int] = (128, 128, 128),
                              activation: str = 'swiglu',
                              activation_clamp: Optional[float] = None,
-                             fast_math: bool = True):
+                             fast_math: bool = True,
+                             timeline_buffer: Optional[torch.Tensor] = None):
     """SM90 MegaMoE — explicit cooperative kernel entry (BLOCK_M=64, BLOCK_N=256,
     two warpgroups N-split one tile and share the activation load). Identical to
     :func:`fp8_mega_moe`; kept as a named entry for A/B tests.
@@ -213,5 +286,6 @@ def fp8_mega_moe_cooperative(y: torch.Tensor,
         sym_buffer.num_experts, sym_buffer.num_topk,
         recipe,
         activation, activation_clamp,
-        fast_math
+        fast_math,
+        timeline_buffer
     )
